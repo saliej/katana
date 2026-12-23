@@ -377,6 +377,14 @@ pub enum ConfirmKind {
     AbortOperation {
         tab: Entity<RepoView>,
     },
+    JjOpRestore {
+        tab: Entity<RepoView>,
+        id: String,
+    },
+    JjOpRevert {
+        tab: Entity<RepoView>,
+        id: String,
+    },
     /// Close the repository's tab (Repository Settings).
     CloseRepo {
         tab: Entity<RepoView>,
@@ -2045,6 +2053,53 @@ impl RepoView {
             return;
         }
         self.run_op("Describe", Op::Jj(JjOp::Describe(message)), true, cx);
+    }
+
+    /// Ask before putting the repository back as it was after the
+    /// `index`th operation of the log.
+    pub fn request_op_restore(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(op) = self.snapshot.operations.get(index).cloned() else {
+            return;
+        };
+        if index == 0 {
+            self.emit_toast("That is the current state already".to_string(), false, cx);
+            return;
+        }
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Restore to an earlier operation".to_string(),
+            message: format!(
+                "Put the whole repository back as it was after operation {} ({}, {})? Every later change to changes and bookmarks is undone. This is itself an operation, so it can be undone.",
+                op.id, op.description, op.ago
+            ),
+            confirm_label: "Restore".to_string(),
+            kind: ConfirmKind::JjOpRestore { tab, id: op.id },
+        }));
+    }
+
+    /// Ask before undoing the `index`th operation alone.
+    pub fn request_op_revert(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(op) = self.snapshot.operations.get(index).cloned() else {
+            return;
+        };
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Revert operation".to_string(),
+            message: format!(
+                "Undo operation {} ({}, {}) on its own? Later operations are kept; this can be undone too.",
+                op.id, op.description, op.ago
+            ),
+            confirm_label: "Revert".to_string(),
+            kind: ConfirmKind::JjOpRevert { tab, id: op.id },
+        }));
+    }
+
+    pub fn jj_op_restore(&mut self, id: String, cx: &mut Context<Self>) {
+        self.run_op("Restore operation", Op::Jj(JjOp::OpRestore(id)), false, cx);
+    }
+
+    pub fn jj_op_revert(&mut self, id: String, cx: &mut Context<Self>) {
+        self.run_op("Revert operation", Op::Jj(JjOp::OpRevert(id)), false, cx);
     }
 
     pub fn jj_new(&mut self, cx: &mut Context<Self>) {

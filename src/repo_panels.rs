@@ -390,10 +390,38 @@ impl RepoView {
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(12.))
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(op.description.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(op.ago.clone()),
                 );
+            // The newest operation is the current state: restoring to it
+            // would change nothing, and reverting it is Undo.
+            let revert = ix;
+            let row = row.child(
+                ui::pill_button(("op-revert", ix), "Revert", false, false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _window, cx| this.request_op_revert(revert, cx),
+                )),
+            );
+            let row = if ix > 0 {
+                let restore = ix;
+                row.child(
+                    ui::pill_button(("op-restore", ix), "Restore to Here", false, false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.request_op_restore(restore, cx)
+                        }),
+                    ),
+                )
+            } else {
+                row
+            };
             list = list.child(row);
         }
 

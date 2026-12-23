@@ -425,6 +425,27 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
             }
             ok(json!(rest))
         }
+        "op-restore" | "op-revert" => {
+            // jj operation log: `op-restore <index>` / `op-revert <index>`
+            // (0 = newest) ask for confirmation, like the buttons.
+            let Some(view) = active else {
+                return err("no active repository");
+            };
+            let Ok(index) = rest.trim().parse::<usize>() else {
+                return err(format!("usage: {cmd} <index>"));
+            };
+            if view.read(cx).snapshot.operations.get(index).is_none() {
+                return err(format!("no operation {index}"));
+            }
+            view.update(cx, |v, cx| {
+                if cmd == "op-restore" {
+                    v.request_op_restore(index, cx)
+                } else {
+                    v.request_op_revert(index, cx)
+                }
+            });
+            ok(json!(index))
+        }
         "sidebar-filter" => {
             let Some(view) = active else {
                 return err("no active repository");
@@ -1514,7 +1535,7 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                 .snapshot
                 .operations
                 .iter()
-                .map(|o| json!({ "id": o.id, "description": o.description }))
+                .map(|o| json!({ "id": o.id, "description": o.description, "ago": o.ago }))
                 .collect();
             let remotes: Vec<Value> = view
                 .snapshot

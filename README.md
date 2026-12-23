@@ -90,6 +90,11 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   (with confirmation), unified staging badges.
 - Jujutsu: working-copy changes with **Restore**; commit composer supports
   **Commit**, **Describe**, **New**, **Squash**, **Undo**.
+- Jujutsu operation log (sidebar **Operation Log**): each operation shows
+  when it ran, and offers **Revert** (`jj op revert`: undo that operation
+  alone, keeping later ones) and **Restore to Here** (`jj op restore`: the
+  whole repository as it was after it). Both ask first, and both are new
+  operations, so they can be undone too.
 - Commit message composer with multi-line textarea, `Ctrl+Enter` commit and
   an **Amend last commit** toggle (Git).
 - Per-file diff view for the selected change with staged/unstaged indication.

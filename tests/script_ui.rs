@@ -2437,3 +2437,111 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+fn jj_available() -> bool {
+    Command::new("jj")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Run jj in `dir` with an isolated config and a fixed identity.
+fn run_jj(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("jj")
+        .current_dir(dir)
+        .args(args)
+        .env("JJ_CONFIG", empty_config_path())
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .output()
+        .expect("run jj");
+    assert!(
+        out.status.success(),
+        "jj {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn scripted_ui_jj_restores_and_reverts_operations() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let repo = temp_dir("jj-oplog");
+    run_jj(&repo, &["git", "init"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "First"]);
+    run_jj(&repo, &["bookmark", "create", "keep", "-r", "@-"]);
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Second"]);
+    run_jj(&repo, &["bookmark", "create", "later", "-r", "@-"]);
+
+    let mut child = katana_cmd()
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    let bookmarks = || {
+        run_jj(&repo, &["bookmark", "list", "-T", "name ++ \"\\n\""])
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    send("wait");
+    send("section ops");
+    let ops = send("state")["tabs"][0]["operations"].clone();
+    let find = |ops: &Value, needle: &str| {
+        ops.as_array()
+            .unwrap()
+            .iter()
+            .position(|o| o["description"].as_str().unwrap_or("").contains(needle))
+    };
+    assert!(!ops[0]["ago"].as_str().unwrap().is_empty(), "{ops}");
+    assert!(
+        ops.as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["id"] != "000000000000"),
+        "the root operation is not listed: {ops}"
+    );
+    // Revert the operation that created `keep` alone: `later` stays.
+    let created_keep = find(&ops, "create bookmark keep").expect("keep op");
+    send(&format!("op-revert {created_keep}"));
+    assert_eq!(send("state")["overlay"]["title"], "Revert operation");
+    send("dialog-confirm");
+    send("wait");
+    assert_eq!(bookmarks(), ["later"], "{}", send("state")["toasts"]);
+
+    // Restore to before `later` existed: both bookmark changes are undone.
+    let ops = send("state")["tabs"][0]["operations"].clone();
+    let before_later = find(&ops, "create bookmark later").expect("later op") + 1;
+    send(&format!("op-restore {before_later}"));
+    assert_eq!(
+        send("state")["overlay"]["title"],
+        "Restore to an earlier operation"
+    );
+    send("dialog-confirm");
+    send("wait");
+    assert_eq!(bookmarks(), ["keep"]);
+    // Restoring to the newest operation (the current state) does nothing.
+    send("op-restore 0");
+    assert_eq!(send("state")["overlay"]["type"], "none");
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}

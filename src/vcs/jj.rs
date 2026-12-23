@@ -283,7 +283,9 @@ fn load_tags(cwd: &Path) -> Vec<String> {
 }
 
 fn load_operations(cwd: &Path) -> Vec<OpEntry> {
-    let template = r#"id.short() ++ "\t" ++ description ++ "\n""#;
+    // The description last: it may contain tabs.
+    let template =
+        r#"id.short() ++ "\t" ++ time.start().ago() ++ "\t" ++ description.first_line() ++ "\n""#;
     let raw = match jj_read(
         cwd,
         &["op", "log", "--no-graph", "-n", "40", "-T", template],
@@ -293,13 +295,18 @@ fn load_operations(cwd: &Path) -> Vec<OpEntry> {
     };
     raw.lines()
         .filter_map(|line| {
-            let (id, description) = line.split_once('\t').unwrap_or((line, ""));
-            if id.is_empty() {
+            let mut fields = line.splitn(3, '\t');
+            let id = fields.next().unwrap_or("").trim();
+            let ago = fields.next().unwrap_or("").trim();
+            let description = fields.next().unwrap_or("").trim();
+            // The root operation (all zeros) is jj's empty starting point.
+            if id.is_empty() || id.bytes().all(|b| b == b'0') {
                 None
             } else {
                 Some(OpEntry {
-                    id: id.trim().to_string(),
-                    description: description.trim().to_string(),
+                    id: id.to_string(),
+                    description: description.to_string(),
+                    ago: ago.to_string(),
                 })
             }
         })
@@ -660,6 +667,17 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
             jj_str(cwd, &["bookmark", "delete", name.trim()])
         }
         JjOp::GitFetch => jj_combined(cwd, &["git", "fetch"]),
+        JjOp::OpRestore(id) | JjOp::OpRevert(id) => {
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("`{id}` is not an operation id"));
+            }
+            let verb = if matches!(op, JjOp::OpRestore(_)) {
+                "restore"
+            } else {
+                "revert"
+            };
+            jj_combined(cwd, &["op", verb, id])
+        }
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),
     }
 }
