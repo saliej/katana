@@ -806,6 +806,80 @@ pub fn blame(repo: &Repo, path: &str) -> Result<Vec<BlameLine>, String> {
 }
 
 /// List commits touching a file.
+/// A search over the whole history: every given part must match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryQuery {
+    /// Text in the commit message (case-insensitive).
+    pub message: Option<String>,
+    /// Text in the author's name or email (case-insensitive).
+    pub author: Option<String>,
+    /// A file (or directory) the commit changed.
+    pub path: Option<String>,
+    /// Text the commit added or removed (git's pickaxe, `-S`).
+    pub content: Option<String>,
+}
+
+impl HistoryQuery {
+    /// Parse the filter box's text: `author:`, `path:` and `content:`
+    /// prefixes (a value with spaces in double quotes), the rest is message
+    /// text. None when there is nothing to search for.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut query = HistoryQuery::default();
+        let mut message: Vec<String> = Vec::new();
+        let mut rest = text.trim();
+        while !rest.is_empty() {
+            let (token, after) = next_token(rest);
+            rest = after.trim_start();
+            let slot = match token.split_once(':') {
+                Some(("author", value)) => Some((&mut query.author, value)),
+                Some(("path", value)) => Some((&mut query.path, value)),
+                Some(("content", value)) => Some((&mut query.content, value)),
+                _ => None,
+            };
+            match slot {
+                Some((slot, value)) => {
+                    let value = value.trim_matches('"').to_string();
+                    if !value.is_empty() {
+                        *slot = Some(value);
+                    }
+                }
+                None => message.push(token.trim_matches('"').to_string()),
+            }
+        }
+        let message = message.join(" ");
+        if !message.is_empty() {
+            query.message = Some(message);
+        }
+        (query != HistoryQuery::default()).then_some(query)
+    }
+}
+
+/// The next whitespace-separated token, keeping a `"..."` value together
+/// (also after a `prefix:`).
+fn next_token(text: &str) -> (&str, &str) {
+    let mut in_quotes = false;
+    for (ix, c) in text.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => return (&text[..ix], &text[ix..]),
+            _ => {}
+        }
+    }
+    (text, "")
+}
+
+/// Search the whole history (newest 600 matches).
+pub fn search_history(
+    repo: &Repo,
+    query: &HistoryQuery,
+    local_branches: &HashSet<String>,
+) -> Result<Vec<Commit>, String> {
+    match repo.kind {
+        VcsKind::Git => git::search_history(repo, query, local_branches),
+        VcsKind::Jj => jj::search_history(repo, query),
+    }
+}
+
 pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     match repo.kind {
         VcsKind::Git => git::file_history(repo, path),
@@ -1963,6 +2037,33 @@ mod tests {
         assert!(parse_push_target("elsewhere/main", &remotes).is_err());
         assert!(parse_push_target("origin/", &remotes).is_err());
         assert!(parse_push_target("origin/-x", &remotes).is_err());
+    }
+
+    #[test]
+    fn parses_history_queries() {
+        assert_eq!(HistoryQuery::parse("  "), None);
+        assert_eq!(
+            HistoryQuery::parse("fix crash"),
+            Some(HistoryQuery {
+                message: Some("fix crash".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            HistoryQuery::parse(r#"author:"Ada L" path:src/a.rs content:engine() login bug"#),
+            Some(HistoryQuery {
+                message: Some("login bug".into()),
+                author: Some("Ada L".into()),
+                path: Some("src/a.rs".into()),
+                content: Some("engine()".into()),
+            })
+        );
+        // An empty prefix value is ignored.
+        assert_eq!(HistoryQuery::parse("author:"), None);
+        assert_eq!(
+            jj::search_revset(&HistoryQuery::parse(r#"author:ada say "hi""#).unwrap()),
+            r#"description(substring-i:"say hi") & author(substring-i:"ada")"#
+        );
     }
 
     #[test]

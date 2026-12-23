@@ -32,13 +32,7 @@ impl RepoView {
         let Some(selected_id) = self.selected_commit.clone() else {
             return placeholder("Select a commit to inspect it");
         };
-        let Some(commit) = self
-            .snapshot
-            .commits
-            .iter()
-            .find(|c| c.id == selected_id)
-            .cloned()
-        else {
+        let Some(commit) = self.find_commit(&selected_id).cloned() else {
             return placeholder("Commit not found");
         };
         let settings = cx.global::<Settings>();

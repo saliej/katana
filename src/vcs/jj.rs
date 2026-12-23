@@ -521,6 +521,49 @@ fn bookmark_revset(name: &str) -> String {
     format!("bookmarks(exact:\"{}\")", escape_revset_string(name))
 }
 
+/// The jj revset for `query` (all parts must match).
+pub fn search_revset(query: &HistoryQuery) -> String {
+    let quote = |text: &str| format!("\"{}\"", escape_revset_string(text));
+    let mut terms = Vec::new();
+    if let Some(message) = &query.message {
+        terms.push(format!("description(substring-i:{})", quote(message)));
+    }
+    if let Some(author) = &query.author {
+        terms.push(format!("author(substring-i:{})", quote(author)));
+    }
+    if let Some(path) = &query.path {
+        // A directory matches the files under it.
+        terms.push(format!("files(root:{})", quote(path)));
+    }
+    if let Some(content) = &query.content {
+        terms.push(format!("diff_lines(substring-i:{})", quote(content)));
+    }
+    if terms.is_empty() {
+        "none()".to_string()
+    } else {
+        terms.join(" & ")
+    }
+}
+
+pub fn search_history(repo: &Repo, query: &HistoryQuery) -> Result<Vec<Commit>, String> {
+    let working_copy = load_working_copy(&repo.path)?;
+    let revset = search_revset(query);
+    let raw = jj_read(
+        &repo.path,
+        &[
+            "log",
+            "--no-graph",
+            "-n",
+            "600",
+            "-r",
+            &revset,
+            "-T",
+            LOG_TEMPLATE,
+        ],
+    )?;
+    Ok(parse_commits(&raw, &working_copy))
+}
+
 pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     let working_copy = load_working_copy(&repo.path)?;
     let revset = format!("files({})", exact_file(path));

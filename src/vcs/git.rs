@@ -1189,6 +1189,55 @@ fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
     lines
 }
 
+/// `git log` over everything shown in the history, filtered by `query`.
+pub fn search_history(
+    repo: &Repo,
+    query: &HistoryQuery,
+    local_branches: &HashSet<String>,
+) -> Result<Vec<Commit>, String> {
+    if !has_head(&repo.path) {
+        return Ok(Vec::new());
+    }
+    let mut args: Vec<String> = [
+        "--no-pager",
+        "--literal-pathspecs",
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--no-show-signature",
+        "--branches",
+        "--remotes",
+        "--tags",
+        "HEAD",
+        "--date-order",
+        "-n",
+        "600",
+        "--no-color",
+        LOG_FORMAT,
+        // Plain text, either case.
+        "--regexp-ignore-case",
+        "--fixed-strings",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(message) = &query.message {
+        args.push(format!("--grep={message}"));
+    }
+    if let Some(author) = &query.author {
+        args.push(format!("--author={author}"));
+    }
+    if let Some(content) = &query.content {
+        args.push(format!("-S{content}"));
+    }
+    if let Some(path) = &query.path {
+        args.push("--".to_string());
+        args.push(path.clone());
+    }
+    let raw = git_owned(&repo.path, &args)?;
+    Ok(parse_log_records(&raw, local_branches))
+}
+
 pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     let raw = git_str(
         &repo.path,

@@ -33,6 +33,7 @@
 //!   select-next | select-prev   move commit selection
 //!   select-file <index|path>    select a working-tree file
 //!   filter <text>               set the history filter
+//!   search [text] | search-clear  search the whole history (Enter in the filter)
 //!   message <text>              set the commit message / description
 //!   amend <on|off>              toggle Git amend
 //!   commit | describe | jj-new | jj-squash | jj-undo | refresh
@@ -239,6 +240,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && !view.stats_loading
                 && !view.file_diff_loading
                 && !view.file_diff_checking
+                && view.search.as_ref().is_none_or(|s| !s.loading)
                 && view
                     .settings_page
                     .as_ref()
@@ -423,6 +425,24 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                     view.update(cx, |v, cx| v.test_remote(name, cx));
                 }
             }
+            ok(json!(rest))
+        }
+        "search" | "search-clear" => {
+            // `search [text]`: search the whole history (Enter in the filter
+            // box); `search-clear` ends it.
+            let Some(view) = active else {
+                return err("no active repository");
+            };
+            if cmd == "search-clear" {
+                view.update(cx, |v, cx| v.clear_search(cx));
+                return ok(json!("cleared"));
+            }
+            if !rest.is_empty() {
+                let text = unescape(rest);
+                let filter = view.read(cx).filter.clone();
+                filter.update(cx, |ed, cx| ed.set_text(text, cx));
+            }
+            view.update(cx, |v, cx| v.start_search(cx));
             ok(json!(rest))
         }
         "sidebar-filter" => {
@@ -1687,6 +1707,13 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                 "operations": operations,
                 "remotes": remotes,
                 "in_progress": view.snapshot.in_progress.map(|kind| kind.name()),
+                "search": view.search.as_ref().map(|s| json!({
+                    "text": s.text,
+                    "loading": s.loading,
+                    "count": s.results.as_ref().map(|r| r.len()),
+                    "ids": s.results.as_ref().map(|r| r.iter().map(|c| c.id.clone()).collect::<Vec<_>>()),
+                    "error": s.error,
+                })),
                 "settings_page": settings_page,
                 "remote_tests": remote_tests,
             });

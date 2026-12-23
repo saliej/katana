@@ -27,7 +27,31 @@ impl RepoView {
         let graphs = self.visible_graph.clone();
         let selected = self.selected_commit.clone();
 
-        let show_graph = self.filter.read(cx).text().trim().is_empty();
+        let show_graph = self.filter.read(cx).text().trim().is_empty()
+            || self.search.as_ref().is_some_and(|s| s.results.is_some());
+        // What the header says about a whole-history search.
+        let search_note: Option<(String, u32)> = self.search.as_ref().map(|s| {
+            if s.loading {
+                ("Searching all history...".to_string(), theme::TEXT_MUTED)
+            } else if let Some(err) = &s.error {
+                (
+                    format!("Search failed: {}", err.lines().next().unwrap_or("")),
+                    theme::RED,
+                )
+            } else {
+                let count = s.results.as_ref().map_or(0, |r| r.len());
+                let more = if count >= 600 {
+                    " (the newest 600)"
+                } else {
+                    ""
+                };
+                (
+                    format!("{count} found in all history{more}"),
+                    theme::ACCENT_BRIGHT,
+                )
+            }
+        });
+        let filter_hint = !self.filter.read(cx).text().trim().is_empty() && self.search.is_none();
 
         let total_count = self.snapshot.commits.len();
         let visible_count = commits.len();
@@ -293,8 +317,29 @@ impl RepoView {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child(format!("{visible_count} / {total_count}")),
+                            .child(match &search_note {
+                                Some(_) => format!("{visible_count}"),
+                                None => format!("{visible_count} / {total_count}"),
+                            }),
                     )
+                    .when_some(search_note, |el, (note, color)| {
+                        el.child(div().text_size(px(11.5)).text_color(rgb(color)).child(note))
+                            .child(
+                                ui::pill_button("search-clear", "Clear", false, false).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.clear_search(cx)
+                                    }),
+                                ),
+                            )
+                    })
+                    .when(filter_hint, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child("Enter: search all history (author:, path:, content:)"),
+                        )
+                    })
                     .child(div().flex_1())
                     .child(Self::render_dock_control(position, cx))
                     .child(filter_input),

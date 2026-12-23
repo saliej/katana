@@ -521,9 +521,21 @@ pub struct RepoView {
     pub(crate) remote_tests: HashMap<String, crate::repo_settings::RemoteTest>,
     /// A background (automatic) fetch is running.
     pub(crate) background_fetch: bool,
+    /// A search of the whole history (Enter in the filter box).
+    pub(crate) search: Option<HistorySearch>,
     pub(crate) last_auto_fetch: std::time::Instant,
     pub(crate) auto_fetch_failed: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A search over the whole history, and its results.
+pub(crate) struct HistorySearch {
+    /// The filter text searched for.
+    pub text: String,
+    pub loading: bool,
+    pub results: Option<Rc<Vec<Commit>>>,
+    pub error: Option<String>,
+    request: u64,
 }
 
 /// The diff saved in a stash, split into files like a commit's.
@@ -543,6 +555,14 @@ impl RepoView {
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&filter, |this, _, cx| {
+            // Editing the text after a search goes back to live filtering.
+            if this
+                .search
+                .as_ref()
+                .is_some_and(|s| s.text != this.filter.read(cx).text().trim())
+            {
+                this.search = None;
+            }
             this.recompute_filter(cx);
             cx.notify();
         }));
@@ -613,6 +633,7 @@ impl RepoView {
             settings_page: None,
             remote_tests: HashMap::new(),
             background_fetch: false,
+            search: None,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -999,6 +1020,12 @@ impl RepoView {
     }
 
     pub(crate) fn recompute_filter(&mut self, cx: &App) {
+        // A whole-history search shows its results instead.
+        if let Some(results) = self.search.as_ref().and_then(|s| s.results.clone()) {
+            self.visible_graph = Rc::new(diff::compute_graph(&results));
+            self.visible_commits = results;
+            return;
+        }
         let needle = self.filter.read(cx).text().trim().to_lowercase();
         let indices: Vec<usize> = self
             .snapshot
@@ -1022,6 +1049,75 @@ impl RepoView {
         );
     }
 
+    /// A commit by id: in the loaded history, or among search results
+    /// (which can go further back).
+    pub(crate) fn find_commit(&self, id: &str) -> Option<&Commit> {
+        self.snapshot
+            .commits
+            .iter()
+            .find(|c| c.id == id)
+            .or_else(|| {
+                self.search
+                    .as_ref()
+                    .and_then(|s| s.results.as_ref())
+                    .and_then(|results| results.iter().find(|c| c.id == id))
+            })
+    }
+
+    /// Search the whole history for the filter box's text (Enter).
+    pub fn start_search(&mut self, cx: &mut Context<Self>) {
+        let text = self.filter.read(cx).text().trim().to_string();
+        let Some(query) = vcs::HistoryQuery::parse(&text) else {
+            self.search = None;
+            self.recompute_filter(cx);
+            cx.notify();
+            return;
+        };
+        let request = self.search.as_ref().map_or(0, |s| s.request) + 1;
+        self.search = Some(HistorySearch {
+            text,
+            loading: true,
+            results: None,
+            error: None,
+            request,
+        });
+        let repo = self.repo.clone();
+        let locals: HashSet<String> = self
+            .snapshot
+            .branches
+            .iter()
+            .filter(|b| !b.is_remote)
+            .map(|b| b.name.clone())
+            .collect();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { vcs::search_history(&repo, &query, &locals) })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(search) = this.search.as_mut().filter(|s| s.request == request) else {
+                    return;
+                };
+                search.loading = false;
+                match result {
+                    Ok(commits) => search.results = Some(Rc::new(commits)),
+                    Err(err) => search.error = Some(err),
+                }
+                this.recompute_filter(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search = None;
+        self.filter.update(cx, |editor, cx| editor.set_text("", cx));
+        self.recompute_filter(cx);
+        cx.notify();
+    }
+
     fn load_commit_detail(&mut self, cx: &mut Context<Self>) {
         self.ensure_commit_files(cx);
         self.detail_request += 1;
@@ -1031,13 +1127,7 @@ impl RepoView {
             self.detail_loading = false;
             return;
         };
-        let Some(commit) = self
-            .snapshot
-            .commits
-            .iter()
-            .find(|c| c.id == commit_id)
-            .cloned()
-        else {
+        let Some(commit) = self.find_commit(&commit_id).cloned() else {
             self.commit_detail = None;
             self.detail_loading = false;
             return;
@@ -1601,7 +1691,7 @@ impl RepoView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let Some(commit) = self.snapshot.commits.iter().find(|c| c.id == id).cloned() else {
+        let Some(commit) = self.find_commit(&id).cloned() else {
             return;
         };
         self.select_commit(id.clone(), cx);
