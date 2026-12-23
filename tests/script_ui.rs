@@ -2437,3 +2437,109 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+fn jj_available() -> bool {
+    Command::new("jj")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Run jj in `dir` with an isolated config and a fixed identity.
+fn run_jj(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("jj")
+        .current_dir(dir)
+        .args(args)
+        .env("JJ_CONFIG", empty_config_path())
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .output()
+        .expect("run jj");
+    assert!(
+        out.status.success(),
+        "jj {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn scripted_ui_jj_describes_any_change() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let repo = temp_dir("jj-describe");
+    run_jj(&repo, &["git", "init"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Old summary\n\nOld body line"]);
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Later change"]);
+
+    let mut child = katana_cmd()
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    send("wait");
+    let find = |state: &Value, summary: &str| {
+        state["tabs"][0]["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["summary"] == summary)
+            .cloned()
+    };
+    let state = send("state");
+    let old = find(&state, "Old summary").expect("old change");
+    let old_change = old["change_id"].as_str().unwrap().to_string();
+    // A change two below the working copy, not `@`.
+    send(&format!("context-menu {}", old["id"].as_str().unwrap()));
+    send("menu-run Describe...");
+    // The description loads first, then the dialog opens.
+    let started = Instant::now();
+    let state = loop {
+        let state = send("state");
+        if state["overlay"]["type"] == "describe" || started.elapsed() > Duration::from_secs(10) {
+            break state;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // Filled with the whole description, not just the summary.
+    assert_eq!(
+        state["overlay"]["text"], "Old summary\n\nOld body line",
+        "{}",
+        state["overlay"]
+    );
+    send("dialog-submit New summary\\n\\nNew body");
+    send("wait");
+    let state = send("state");
+    let renamed = find(&state, "New summary").expect("described");
+    assert_eq!(
+        renamed["change_id"],
+        old_change.as_str(),
+        "same change, new description"
+    );
+    assert!(find(&state, "Later change").is_some(), "descendants kept");
+    let body = run_jj(
+        &repo,
+        &["log", "--no-graph", "-r", &old_change, "-T", "description"],
+    );
+    assert_eq!(body.trim_end(), "New summary\n\nNew body");
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}

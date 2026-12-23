@@ -39,6 +39,8 @@ pub enum MenuAction {
         id: String,
         label: String,
     },
+    /// jj: edit the description of a change.
+    JjDescribe(String),
     // Sidebar items.
     NewBranch,
     FetchRemote(String),
@@ -549,6 +551,10 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
     }
 
     let id = commit.id.clone();
+    entries.push(MenuEntry::item(
+        "Describe...",
+        MenuAction::JjDescribe(id.clone()),
+    ));
     entries.push(MenuEntry::item(
         "Edit (Check Out)",
         MenuAction::JjEdit(id.clone()),

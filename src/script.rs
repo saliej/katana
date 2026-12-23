@@ -1352,6 +1352,15 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                     app.submit_prompt(cx);
                 }
                 Some(Overlay::Confirm(_)) => app.accept_confirm(cx),
+                Some(Overlay::Describe(dialog)) => {
+                    // `dialog-submit [text]` (`\n` for new lines); without
+                    // text the editor's content is saved.
+                    if !rest.is_empty() {
+                        let text = unescape(rest);
+                        dialog.input.update(cx, |ed, cx| ed.set_text(text, cx));
+                    }
+                    app.submit_describe(cx);
+                }
                 Some(Overlay::AddRemote(dialog)) => {
                     // `dialog-submit [url]` or `dialog-submit <name> <url>`;
                     // `dialog-submit` alone submits the fields as they are.
@@ -1738,6 +1747,12 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
             "confirm_label": dialog.confirm_label,
         }),
         Some(Overlay::Help) => json!({ "type": "help" }),
+        Some(Overlay::Describe(dialog)) => json!({
+            "type": "describe",
+            "rev": dialog.rev,
+            "label": dialog.label,
+            "text": dialog.input.read(cx).text(),
+        }),
         Some(Overlay::AddRemote(dialog)) => json!({
             "type": "add_remote",
             "name": dialog.name_input.read(cx).text(),

@@ -443,6 +443,14 @@ pub enum RepoEvent {
     Prompt(PromptDialog),
     /// Open the Add Remote dialog for this tab.
     AddRemote(Entity<RepoView>),
+    /// Open the description editor of a jj change.
+    Describe {
+        tab: Entity<RepoView>,
+        rev: String,
+        /// Short change id for the title.
+        label: String,
+        message: String,
+    },
 }
 
 impl EventEmitter<RepoEvent> for RepoView {}
@@ -1738,6 +1746,7 @@ impl RepoView {
             MenuAction::RequestClearStashes => self.request_clear_stashes(cx),
             MenuAction::ShowOperations => self.set_section(Section::Stashes, cx),
             MenuAction::JjUndo => self.jj_undo(cx),
+            MenuAction::JjDescribe(rev) => self.request_describe(rev, cx),
         }
         cx.notify();
     }
@@ -2045,6 +2054,50 @@ impl RepoView {
             return;
         }
         self.run_op("Describe", Op::Jj(JjOp::Describe(message)), true, cx);
+    }
+
+    /// Open the description editor for any change, filled with its
+    /// current description (loaded first: summaries are only first lines).
+    pub fn request_describe(&mut self, rev: String, cx: &mut Context<Self>) {
+        let Some(commit) = self.snapshot.commits.iter().find(|c| c.id == rev).cloned() else {
+            return;
+        };
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let message = cx
+                .background_spawn({
+                    let commit = commit.clone();
+                    async move { vcs::load_commit_message(&repo, &commit) }
+                })
+                .await;
+            this.update(cx, |this, cx| match message {
+                Ok(message) => {
+                    let label = commit
+                        .short_change_id()
+                        .map(|c| c.chars().take(8).collect())
+                        .unwrap_or_else(|| commit.short_id.clone());
+                    cx.emit(RepoEvent::Describe {
+                        tab: cx.entity(),
+                        rev: commit.id.clone(),
+                        label,
+                        message: message.trim_end().to_string(),
+                    });
+                }
+                Err(err) => this.emit_toast(err, true, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn describe_change(&mut self, rev: String, message: String, cx: &mut Context<Self>) {
+        let message = message.trim().to_string();
+        self.run_op(
+            "Describe",
+            Op::Jj(JjOp::DescribeRev { rev, message }),
+            false,
+            cx,
+        );
     }
 
     pub fn jj_new(&mut self, cx: &mut Context<Self>) {

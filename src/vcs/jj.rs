@@ -620,6 +620,10 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
             }
             jj_str(cwd, &["describe", "-m", message])
         }
+        JjOp::DescribeRev { rev, message } => {
+            validate_rev(rev)?;
+            jj_str(cwd, &["describe", "-r", rev.trim(), "-m", message])
+        }
         JjOp::Commit(message) => {
             if message.trim().is_empty() {
                 return Err("Commit message cannot be empty".to_string());

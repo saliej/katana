@@ -528,6 +528,11 @@ pub enum GitOp {
 #[derive(Clone, Debug)]
 pub enum JjOp {
     Describe(String),
+    /// Set the description of any change (empty clears it).
+    DescribeRev {
+        rev: String,
+        message: String,
+    },
     Commit(String),
     New,
     Edit(String),
