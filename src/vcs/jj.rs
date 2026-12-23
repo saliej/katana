@@ -563,6 +563,19 @@ pub fn push_remote(repo: &Repo, remotes: &[String]) -> Option<String> {
     }
 }
 
+/// A bookmark name jj takes literally: also free of the characters its
+/// patterns use (`track` and `--bookmark` read patterns).
+fn validate_bookmark_name(name: &str) -> Result<(), String> {
+    validate_ref_name(name)?;
+    if name.contains(['{', '}', '*', '?', '[', ']']) {
+        return Err(format!(
+            "Unsupported characters in bookmark `{}`",
+            name.trim()
+        ));
+    }
+    Ok(())
+}
+
 fn validate_remote_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
@@ -681,6 +694,29 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
         JjOp::BookmarkDelete(name) => {
             validate_ref_name(name)?;
             jj_str(cwd, &["bookmark", "delete", name.trim()])
+        }
+        JjOp::BookmarkSet { name, rev } => {
+            validate_bookmark_name(name)?;
+            validate_rev(rev)?;
+            jj_combined(cwd, &["bookmark", "set", name.trim(), "-r", rev.trim()])
+        }
+        JjOp::BookmarkRename { old, new } => {
+            validate_bookmark_name(old)?;
+            validate_bookmark_name(new)?;
+            jj_combined(cwd, &["bookmark", "rename", old.trim(), new.trim()])
+        }
+        JjOp::BookmarkTrack(remote_bookmark) | JjOp::BookmarkUntrack(remote_bookmark) => {
+            let (name, remote) = remote_bookmark
+                .rsplit_once('@')
+                .ok_or_else(|| format!("`{remote_bookmark}` is not a remote bookmark"))?;
+            validate_bookmark_name(name)?;
+            validate_remote_name(remote)?;
+            let verb = if matches!(op, JjOp::BookmarkTrack(_)) {
+                "track"
+            } else {
+                "untrack"
+            };
+            jj_combined(cwd, &["bookmark", verb, &format!("{name}@{remote}")])
         }
         JjOp::GitFetch => jj_combined(cwd, &["git", "fetch"]),
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),

@@ -149,6 +149,11 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   bookmarks. Bookmark menus offer **Push '<name>'** (that bookmark only), and
   the commit menu **Push Change**, which pushes the change under a generated
   `push-<change id>` bookmark (`--change`).
+- jj bookmarks: **Move Bookmark Here...** on any change (an existing
+  bookmark moves, also backwards or sideways; a new name creates one), and on
+  a bookmark **Move to Working Copy** / **Move to Parent of Working Copy**
+  (where `jj commit` leaves the work) and **Rename...**; remote bookmarks
+  **Track** / **Untrack**. Moves use change ids, so they follow rewrites.
 - **Remotes panel**: list remotes and URLs, add remote, remove remote
   (confirmation), fetch a single remote, prune remote-tracking refs, copy URL.
 - **Credentials**: when git or ssh needs a user name, password, personal

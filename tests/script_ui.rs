@@ -2623,3 +2623,135 @@ fn scripted_ui_jj_push_creates_new_bookmarks_and_changes() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+#[test]
+fn scripted_ui_jj_moves_renames_and_tracks_bookmarks() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let bare = temp_dir("jj-bookmarks-remote");
+    run_git(&bare, &["init", "-q", "--bare"]);
+    let repo = temp_dir("jj-bookmarks");
+    run_jj(&repo, &["git", "init"]);
+    run_jj(
+        &repo,
+        &[
+            "git",
+            "remote",
+            "add",
+            "origin",
+            &bare.path().display().to_string(),
+        ],
+    );
+    for (file, message) in [("a.txt", "One"), ("b.txt", "Two"), ("c.txt", "Three")] {
+        std::fs::write(repo.join(file), "x\n").unwrap();
+        run_jj(&repo, &["commit", "-m", message]);
+    }
+    run_jj(&repo, &["bookmark", "create", "main", "-r", "@---"]);
+
+    let mut child = katana_cmd()
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    let on = |name: &str| {
+        run_jj(
+            &repo,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                name,
+                "-T",
+                "description.first_line()",
+            ],
+        )
+        .trim()
+        .to_string()
+    };
+    send("wait");
+    // Sidebar: Move to Parent of Working Copy (where `jj commit` leaves work).
+    send("sidebar-menu branch:main");
+    send("menu-run Move to Parent of Working Copy");
+    send("wait");
+    assert_eq!(on("main"), "Three", "{}", send("state")["toasts"]);
+
+    // Commit menu: Move Bookmark Here, backwards (allowed, jj warns).
+    let state = send("state");
+    let one = state["tabs"][0]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["summary"] == "One")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(&format!("context-menu {one}"));
+    send("menu-run Move Bookmark Here...");
+    let overlay = send("state")["overlay"].clone();
+    assert_eq!(overlay["title"], "Move bookmark here", "{overlay}");
+    assert_eq!(overlay["value"], "main", "the only bookmark is the guess");
+    send("dialog-submit main");
+    send("wait");
+    assert_eq!(on("main"), "One");
+
+    // Rename; a name in use keeps the dialog open.
+    run_jj(&repo, &["bookmark", "create", "taken", "-r", "@-"]);
+    send("refresh");
+    send("wait");
+    send("sidebar-menu branch:main");
+    send("menu-run Rename...");
+    send("dialog-submit taken");
+    assert_eq!(send("state")["overlay"]["title"], "Rename 'main'");
+    send("dialog-submit trunk");
+    send("wait");
+    assert_eq!(on("trunk"), "One");
+    let names: Vec<String> = send("state")["tabs"][0]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!names.contains(&"main".to_string()), "{names:?}");
+
+    // Untrack and track a remote bookmark.
+    run_jj(&repo, &["git", "push", "--bookmark", "trunk"]);
+    send("refresh");
+    send("wait");
+    let tracked = |send: &mut dyn FnMut(&str) -> Value| {
+        send("state")["tabs"][0]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "trunk@origin")
+            .map(|b| b["tracked"] == true)
+    };
+    assert_eq!(tracked(&mut send), Some(true));
+    send("sidebar-click remote:origin");
+    send("sidebar-menu rbranch:origin:trunk");
+    send("menu-run Untrack 'trunk@origin'");
+    send("wait");
+    assert_eq!(tracked(&mut send), Some(false));
+    send("sidebar-menu rbranch:origin:trunk");
+    send("menu-run Track 'trunk@origin'");
+    send("wait");
+    assert_eq!(tracked(&mut send), Some(true));
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}

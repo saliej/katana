@@ -564,6 +564,19 @@ pub enum JjOp {
         rev: String,
     },
     BookmarkDelete(String),
+    /// Point a bookmark at a change (creating it if missing); moving it
+    /// backwards or sideways is allowed (jj warns).
+    BookmarkSet {
+        name: String,
+        rev: String,
+    },
+    BookmarkRename {
+        old: String,
+        new: String,
+    },
+    /// Start or stop tracking `name@remote`.
+    BookmarkTrack(String),
+    BookmarkUntrack(String),
     Duplicate(String),
     NewChild(String),
     GitFetch,

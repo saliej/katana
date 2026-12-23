@@ -5,7 +5,7 @@
 //! go through the same confirmation dialogs as before.
 
 use crate::sidebar_tree::{SectionKey, SidebarItem};
-use crate::vcs::{Commit, RefKind, ResetMode, VcsKind};
+use crate::vcs::{Branch, Commit, RefKind, ResetMode, VcsKind};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
@@ -41,6 +41,17 @@ pub enum MenuAction {
     },
     /// jj: push a bookmark (creating it on the remote if new).
     JjPushBookmark(String),
+    /// jj: point a bookmark at a change (by change id).
+    JjBookmarkSet {
+        name: String,
+        rev: String,
+    },
+    /// jj: ask which bookmark to move to (or create at) a change.
+    JjMoveBookmarkHere(String),
+    JjRenameBookmark(String),
+    /// jj: start / stop tracking `name@remote`.
+    JjTrack(String),
+    JjUntrack(String),
     /// jj: push a change under a generated `push-...` bookmark.
     JjPushChange(String),
     // Sidebar items.
@@ -133,12 +144,14 @@ pub struct MenuContext<'a> {
     pub current_branch: Option<&'a str>,
     /// The commit HEAD points at (git) or the working-copy commit (jj).
     pub head_id: Option<&'a str>,
+    /// All branches / bookmarks (jj: whether remote ones are tracked).
+    pub branches: &'a [Branch],
 }
 
 pub fn commit_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     match ctx.kind {
         VcsKind::Git => git_menu(commit, ctx),
-        VcsKind::Jj => jj_menu(commit),
+        VcsKind::Jj => jj_menu(commit, ctx),
     }
 }
 
@@ -148,6 +161,10 @@ pub struct SidebarMenuContext<'a> {
     pub current_branch: Option<&'a str>,
     pub remote_url: Option<&'a str>,
     pub has_stashes: bool,
+    /// All branches / bookmarks (jj: whether remote ones are tracked).
+    pub branches: &'a [Branch],
+    /// jj: the change ids of the working copy and its first parent.
+    pub working_copy: Option<(String, Option<String>)>,
 }
 
 /// The right-click menu of a sidebar row; empty when it has none.
@@ -261,6 +278,28 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                 MenuAction::JjPushBookmark(name.clone()),
             ),
             MenuEntry::Separator,
+            match ctx.working_copy {
+                Some((ref here, _)) => MenuEntry::item(
+                    "Move to Working Copy",
+                    MenuAction::JjBookmarkSet {
+                        name: name.clone(),
+                        rev: here.clone(),
+                    },
+                ),
+                None => MenuEntry::disabled("Move to Working Copy"),
+            },
+            match ctx.working_copy {
+                Some((_, Some(ref parent))) => MenuEntry::item(
+                    "Move to Parent of Working Copy",
+                    MenuAction::JjBookmarkSet {
+                        name: name.clone(),
+                        rev: parent.clone(),
+                    },
+                ),
+                _ => MenuEntry::disabled("Move to Parent of Working Copy"),
+            },
+            MenuEntry::item("Rename...", MenuAction::JjRenameBookmark(name.clone())),
+            MenuEntry::Separator,
             MenuEntry::item("Delete...", MenuAction::RequestDeleteBranch(name.clone())),
             MenuEntry::Separator,
             copy("Copy Bookmark Name", "bookmark name", name),
@@ -268,6 +307,7 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
         (SidebarItem::RemoteBranch { name, .. }, VcsKind::Jj) => vec![
             MenuEntry::Header(name.clone()),
             MenuEntry::item("New Change Here", MenuAction::CheckoutBranch(name.clone())),
+            track_item(name, ctx.branches),
             MenuEntry::Separator,
             copy("Copy Bookmark Name", "bookmark name", name),
         ],
@@ -501,7 +541,25 @@ fn git_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     entries
 }
 
-fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
+/// jj: Track or Untrack for a remote bookmark, by whether it is tracked.
+fn track_item(name: &str, branches: &[Branch]) -> MenuEntry {
+    let tracked = branches
+        .iter()
+        .any(|b| b.is_remote && b.name == name && b.tracked);
+    if tracked {
+        MenuEntry::item(
+            format!("Untrack '{name}'"),
+            MenuAction::JjUntrack(name.to_string()),
+        )
+    } else {
+        MenuEntry::item(
+            format!("Track '{name}'"),
+            MenuAction::JjTrack(name.to_string()),
+        )
+    }
+}
+
+fn jj_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     for r in &commit.refs {
         let name = r.name.clone();
@@ -515,6 +573,10 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
                 sub.push(MenuEntry::item(
                     format!("Push '{name}'"),
                     MenuAction::JjPushBookmark(name.clone()),
+                ));
+                sub.push(MenuEntry::item(
+                    "Rename...",
+                    MenuAction::JjRenameBookmark(name.clone()),
                 ));
                 sub.push(MenuEntry::Separator);
                 sub.push(MenuEntry::item(
@@ -535,6 +597,7 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
                     "New Change Here",
                     MenuAction::CheckoutBranch(name.clone()),
                 ));
+                sub.push(track_item(&name, ctx.branches));
                 sub.push(MenuEntry::Separator);
                 sub.push(MenuEntry::item(
                     "Copy Bookmark Name",
@@ -583,6 +646,10 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
     entries.push(MenuEntry::item(
         "New Bookmark...",
         MenuAction::NewBranchAt(id.clone()),
+    ));
+    entries.push(MenuEntry::item(
+        "Move Bookmark Here...",
+        MenuAction::JjMoveBookmarkHere(commit.change_id.clone().unwrap_or_else(|| id.clone())),
     ));
     entries.push(MenuEntry::item(
         "New Tag...",
@@ -685,6 +752,7 @@ mod tests {
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("ffff"),
+            branches: &[],
         };
         let menu = commit_menu(&c, &ctx);
         let top = labels(&menu);
@@ -735,6 +803,7 @@ mod tests {
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("abc"),
+            branches: &[],
         };
         let menu = commit_menu(&c, &ctx);
         let merge = find_action(&menu, &["Merge into 'main'"]).unwrap();
@@ -747,6 +816,7 @@ mod tests {
             kind: VcsKind::Git,
             current_branch: None,
             head_id: None,
+            branches: &[],
         };
         assert!(find_action(&commit_menu(&c, &ctx), &["Reset 'HEAD' to Here"]).is_some());
     }
@@ -758,6 +828,8 @@ mod tests {
             current_branch: Some("main"),
             remote_url: Some("https://example.invalid/r.git"),
             has_stashes: true,
+            branches: &[],
+            working_copy: None,
         };
         let branch = SidebarItem::LocalBranch {
             name: "feature/x".to_string(),
@@ -792,6 +864,8 @@ mod tests {
             current_branch: None,
             remote_url: None,
             has_stashes: false,
+            branches: &[],
+            working_copy: None,
         };
         let ops = sidebar_menu(&SidebarItem::Operations, &jj);
         assert_eq!(
@@ -811,6 +885,7 @@ mod tests {
             kind: VcsKind::Jj,
             current_branch: None,
             head_id: None,
+            branches: &[],
         };
         let menu = commit_menu(&c, &ctx);
         assert_eq!(
