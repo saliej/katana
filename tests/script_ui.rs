@@ -2604,6 +2604,57 @@ fn scripted_ui_jj_splits_squashes_and_absorbs() {
     send("wait");
     let root_f = run_jj(&repo, &["file", "show", "-r", &root_change, "f.txt"]);
     assert_eq!(root_f, "1\nTWO\n3\n", "{}", send("state")["toasts"]);
+
+    // A rename is one row and moves whole when split off.
+    std::fs::rename(repo.join("c.txt"), repo.join("moved.txt")).unwrap();
+    std::fs::write(repo.join("other.txt"), "o\n").unwrap();
+    run_jj(&repo, &["describe", "-m", "Rename and more"]);
+    send("refresh");
+    send("wait");
+    let renamed = id_of(&mut send, "Rename and more");
+    open_files(&mut send, &renamed, "Split...");
+    let files = send("state")["overlay"]["files"].clone();
+    assert!(files.to_string().contains("c.txt -> moved.txt"), "{files}");
+    send("files-toggle c.txt -> moved.txt");
+    send("files-split Just the rename");
+    send("wait");
+    let statuses = run_jj(
+        &repo,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            "description(substring:\"Just the rename\")",
+            "-T",
+            "self.diff().files().map(|f| f.status() ++ \" \" ++ f.path()).join(\",\")",
+        ],
+    );
+    assert_eq!(
+        statuses.trim(),
+        "renamed moved.txt",
+        "a whole rename, not a copy"
+    );
+
+    // Squash > Into Parent: the rest joins it, descriptions combined.
+    let rest = id_of(&mut send, "Rename and more");
+    send(&format!("context-menu {rest}"));
+    send("menu-run Squash > Into Parent");
+    send("wait");
+    let description = run_jj(
+        &repo,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            "description(substring:\"Just the rename\")",
+            "-T",
+            "description",
+        ],
+    );
+    assert!(
+        description.contains("Just the rename") && description.contains("Rename and more"),
+        "{description}"
+    );
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }

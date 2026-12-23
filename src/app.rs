@@ -73,7 +73,8 @@ pub struct FileHistoryDialog {
 pub struct FilesDialog {
     pub tab: Entity<RepoView>,
     pub rev: String,
-    pub files: Vec<String>,
+    /// One entry per file, or per rename (both its paths).
+    pub files: Vec<crate::vcs::jj::ChangedEntry>,
     pub checked: Vec<bool>,
     /// The description of the part split off.
     pub message: Entity<Editor>,
@@ -1295,7 +1296,7 @@ impl KatanaApp {
             .iter()
             .zip(&dialog.checked)
             .filter(|(_, checked)| **checked)
-            .map(|(path, _)| path.clone())
+            .flat_map(|(entry, _)| entry.paths.clone())
             .collect();
         let message = dialog.message.read(cx).text().to_string();
         let started = dialog.tab.update(cx, |view, cx| {

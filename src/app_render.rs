@@ -1235,7 +1235,7 @@ impl KatanaApp {
             .border_1()
             .border_color(rgb(theme::BORDER))
             .rounded(px(6.));
-        for (ix, (path, checked)) in dialog.files.iter().zip(&dialog.checked).enumerate() {
+        for (ix, (entry, checked)) in dialog.files.iter().zip(&dialog.checked).enumerate() {
             let checked = *checked;
             list = list.child(
                 div()
@@ -1268,7 +1268,7 @@ impl KatanaApp {
                         div()
                             .font_family(theme::MONO_FONT)
                             .text_size(px(12.))
-                            .child(path.clone()),
+                            .child(entry.label.clone()),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.toggle_file_choice(ix, cx)
@@ -1296,9 +1296,15 @@ impl KatanaApp {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Tick files, then split them off into a new change before this one (described below), or squash them into the parent."),
+                    .child("Tick files, then Split Off (they stay in this change, which takes the description below; the rest moves to a new change on top, keeping the current description), or Squash them into the parent."),
             )
             .child(list)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("Description (Split Off only)"),
+            )
             .child(ui::input_view(dialog.message, window, cx, None, px(32.)))
             .child(
                 div()

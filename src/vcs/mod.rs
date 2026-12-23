@@ -552,8 +552,9 @@ pub enum JjOp {
         into: Option<String>,
         paths: Vec<String>,
     },
-    /// Split `paths` of change `rev` off into a new change before it, with
-    /// `message`; the rest keeps the original description.
+    /// Split `paths` of change `rev` off, described as `message`: they keep
+    /// the change id (jj's choice); the rest becomes a new change on top,
+    /// keeping the original description.
     Split {
         rev: String,
         message: String,

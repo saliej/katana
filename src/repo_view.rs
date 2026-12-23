@@ -451,7 +451,7 @@ pub enum RepoEvent {
     ChooseFiles {
         tab: Entity<RepoView>,
         rev: String,
-        files: Vec<String>,
+        files: Vec<crate::vcs::jj::ChangedEntry>,
     },
 }
 

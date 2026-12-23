@@ -433,7 +433,8 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
             };
             match cmd {
                 "files-toggle" => {
-                    let Some(index) = dialog.files.iter().position(|p| p == rest.trim()) else {
+                    let Some(index) = dialog.files.iter().position(|f| f.label == rest.trim())
+                    else {
                         return err(format!("no file {rest} in the dialog"));
                     };
                     app.toggle_file_choice(index, cx);
@@ -1766,7 +1767,7 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
         Some(Overlay::Files(dialog)) => json!({
             "type": "files",
             "rev": dialog.rev,
-            "files": dialog.files,
+            "files": dialog.files.iter().map(|f| f.label.clone()).collect::<Vec<_>>(),
             "checked": dialog.checked,
         }),
         Some(Overlay::AddRemote(dialog)) => json!({
