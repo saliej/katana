@@ -81,6 +81,8 @@ fn history(
                     is_remote: remote,
                     target: commit.id().shorten()?.to_string(),
                     summary: commit.message()?.summary().to_string(),
+                    tracked: remote,
+                    conflict: false,
                 });
             }
         } else {

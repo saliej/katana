@@ -367,6 +367,8 @@ mod tests {
             is_remote: remote,
             target: "abc1234".to_string(),
             summary: String::new(),
+            tracked: remote,
+            conflict: false,
         }
     }
 

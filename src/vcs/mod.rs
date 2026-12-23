@@ -271,6 +271,29 @@ pub struct Branch {
     pub is_remote: bool,
     pub target: String,
     pub summary: String,
+    /// The remote branch is tracked by a local one (jj; Git remote-tracking
+    /// branches always count as tracked).
+    pub tracked: bool,
+    /// jj: the bookmark points at several commits (`target` is `-`).
+    pub conflict: bool,
+}
+
+impl Branch {
+    /// For a remote branch (`name@remote` in jj, `remote/name` in Git): the
+    /// remote's name.
+    pub fn jj_remote(&self) -> Option<&str> {
+        self.is_remote
+            .then(|| self.name.rsplit_once('@').map(|(_, remote)| remote))
+            .flatten()
+    }
+
+    /// For a jj remote bookmark: the bookmark's name without `@remote`.
+    pub fn jj_local_name(&self) -> &str {
+        match self.jj_remote() {
+            Some(remote) => &self.name[..self.name.len() - remote.len() - 1],
+            None => &self.name,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -550,6 +573,10 @@ pub enum JjOp {
     PushBookmark {
         name: String,
         remote: Option<String>,
+        /// Start tracking an existing, untracked `name@remote` first.
+        track: bool,
+        /// Then push the tracked bookmarks too (the Push button's flow).
+        and_tracked: bool,
     },
     /// Push a change under a generated `push-<change id>` bookmark.
     PushChange {
@@ -1974,6 +2001,32 @@ mod tests {
         assert!(parse_push_target("elsewhere/main", &remotes).is_err());
         assert!(parse_push_target("origin/", &remotes).is_err());
         assert!(parse_push_target("origin/-x", &remotes).is_err());
+    }
+
+    #[test]
+    fn splits_jj_remote_bookmark_names() {
+        let remote = |name: &str| Branch {
+            name: name.to_string(),
+            is_current: false,
+            is_remote: true,
+            target: String::new(),
+            summary: String::new(),
+            tracked: true,
+            conflict: false,
+        };
+        let b = remote("feat@origin");
+        assert_eq!((b.jj_local_name(), b.jj_remote()), ("feat", Some("origin")));
+        // A bookmark name may itself contain `@`: the remote is the last part.
+        let b = remote("me@work@upstream");
+        assert_eq!(
+            (b.jj_local_name(), b.jj_remote()),
+            ("me@work", Some("upstream"))
+        );
+        let local = Branch {
+            is_remote: false,
+            ..remote("feat")
+        };
+        assert_eq!((local.jj_local_name(), local.jj_remote()), ("feat", None));
     }
 
     #[test]

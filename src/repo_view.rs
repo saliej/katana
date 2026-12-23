@@ -422,6 +422,8 @@ pub enum PromptKind {
     },
     PushBookmark {
         tab: Entity<RepoView>,
+        /// The resolved push remote (None when ambiguous).
+        remote: Option<String>,
     },
     Init {
         vcs: VcsKind,
@@ -524,6 +526,8 @@ pub struct RepoView {
     pub(crate) remote_tests: HashMap<String, crate::repo_settings::RemoteTest>,
     /// A background (automatic) fetch is running.
     pub(crate) background_fetch: bool,
+    /// jj: the push remote is being resolved before a push.
+    pub(crate) resolving_push: bool,
     pub(crate) last_auto_fetch: std::time::Instant,
     pub(crate) auto_fetch_failed: bool,
     _subscriptions: Vec<Subscription>,
@@ -616,6 +620,7 @@ impl RepoView {
             settings_page: None,
             remote_tests: HashMap::new(),
             background_fetch: false,
+            resolving_push: false,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -2163,15 +2168,7 @@ impl RepoView {
                 }
                 self.run_op("Push", Op::Git(GitOp::Push), false, cx)
             }
-            VcsKind::Jj => {
-                // A plain jj push skips bookmarks the remote does not have:
-                // offer to create one.
-                if let Some(name) = self.new_bookmark_to_push() {
-                    self.prompt_push_bookmark(name, cx);
-                    return;
-                }
-                self.run_op("Push", Op::Jj(JjOp::GitPush), false, cx)
-            }
+            VcsKind::Jj => self.jj_push(cx),
         }
     }
 
@@ -2441,104 +2438,194 @@ impl RepoView {
         }));
     }
 
-    /// jj: a local bookmark no remote has yet, preferring one on the
-    /// working-copy change or its parent (what was just worked on).
-    fn new_bookmark_to_push(&self) -> Option<String> {
-        let branches = &self.snapshot.branches;
-        let is_new = |name: &str| {
-            let prefix = format!("{name}@");
-            !branches
-                .iter()
-                .any(|b| b.is_remote && b.name.starts_with(&prefix))
-        };
-        let new: Vec<&crate::vcs::Branch> = branches
+    /// jj: resolve the push remote (`git.push`, else `origin`, else the only
+    /// remote; None when ambiguous) in the background, then continue.
+    fn with_jj_push_remote(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
+    ) {
+        let repo = self.repo.clone();
+        let remotes: Vec<String> = self
+            .snapshot
+            .remotes
             .iter()
-            .filter(|b| !b.is_remote && is_new(&b.name))
+            .map(|r| r.name.clone())
             .collect();
-        if new.is_empty() || self.snapshot.remotes.is_empty() {
+        self.resolving_push = true;
+        cx.spawn(async move |this, cx| {
+            let remote = cx
+                .background_spawn(async move { vcs::jj::push_remote(&repo, &remotes) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.resolving_push = false;
+                then(this, remote, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// jj Push: a plain push skips bookmarks the remote does not have, so
+    /// when one on the working-copy change or its parent is new, ask first.
+    fn jj_push(&mut self, cx: &mut Context<Self>) {
+        self.with_jj_push_remote(cx, |this, remote, cx| {
+            match this.new_bookmark_to_push(remote.as_deref()) {
+                Some(name) => this.prompt_push_bookmark(name, remote, cx),
+                None => this.run_op("Push", Op::Jj(JjOp::GitPush), false, cx),
+            }
+        });
+    }
+
+    /// The remote bookmark `name@remote`, if jj knows it.
+    fn jj_remote_bookmark(&self, name: &str, remote: &str) -> Option<&crate::vcs::Branch> {
+        self.snapshot
+            .branches
+            .iter()
+            .find(|b| b.jj_remote() == Some(remote) && b.jj_local_name() == name)
+    }
+
+    /// jj: a local bookmark on the working-copy change or its parent (what
+    /// was just worked on) that `remote` does not track yet. Bookmarks
+    /// elsewhere are left alone: Push never nags about old local-only ones.
+    fn new_bookmark_to_push(&self, remote: Option<&str>) -> Option<String> {
+        if self.snapshot.remotes.is_empty() {
             return None;
         }
-        let working = self.snapshot.commits.iter().find(|c| c.is_working_copy);
-        let near: Vec<&str> = working
-            .map(|c| {
-                let mut ids = vec![c.id.as_str()];
-                ids.extend(c.parents.iter().map(String::as_str));
-                ids
-            })
-            .unwrap_or_default();
-        let on = |b: &&&crate::vcs::Branch| {
-            !b.target.is_empty() && near.iter().any(|id| id.starts_with(&b.target))
+        let working = self.snapshot.commits.iter().find(|c| c.is_working_copy)?;
+        let mut near = vec![working.id.as_str()];
+        near.extend(working.parents.iter().map(String::as_str));
+        let tracked_on = |name: &str| match remote {
+            Some(remote) => self
+                .jj_remote_bookmark(name, remote)
+                .is_some_and(|b| b.tracked),
+            None => self
+                .snapshot
+                .branches
+                .iter()
+                .any(|b| b.tracked && b.jj_remote().is_some() && b.jj_local_name() == name),
         };
-        new.iter()
-            .find(on)
-            .or_else(|| new.first())
-            .map(|b| b.name.clone())
+        let mut candidates: Vec<&crate::vcs::Branch> = self
+            .snapshot
+            .branches
+            .iter()
+            .filter(|b| !b.is_remote && !b.conflict && b.target != "-")
+            .filter(|b| !tracked_on(&b.name))
+            .filter(|b| near.iter().any(|id| id.starts_with(&b.target)))
+            .collect();
+        // The working copy's own bookmark first, then its parent's.
+        candidates.sort_by_key(|b| !working.id.starts_with(&b.target));
+        candidates.first().map(|b| b.name.clone())
     }
 
-    /// The remote jj pushes to: left to jj (`git.push`, else `origin`) when
-    /// there is an `origin`, else the only or first remote.
-    fn jj_push_remote(&self) -> Option<String> {
-        let remotes = &self.snapshot.remotes;
-        if remotes.iter().any(|r| r.name == "origin") {
-            None
-        } else {
-            remotes.first().map(|r| r.name.clone())
-        }
-    }
-
-    fn prompt_push_bookmark(&mut self, name: String, cx: &mut Context<Self>) {
+    fn prompt_push_bookmark(
+        &mut self,
+        name: String,
+        remote: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let tab = cx.entity();
-        let remote = self
-            .jj_push_remote()
+        let shown_remote = remote
+            .clone()
+            .or_else(|| self.snapshot.remotes.first().map(|r| r.name.clone()))
             .unwrap_or_else(|| "origin".to_string());
+        let target = format!("{name}@{shown_remote}");
         let input = cx.new(|cx| {
-            let mut editor = Editor::new(name.clone(), false, cx);
-            editor.set_text(name.clone(), cx);
+            let mut editor = Editor::new(target.clone(), false, cx);
+            editor.set_text(target.clone(), cx);
             editor
         });
         cx.emit(RepoEvent::Prompt(PromptDialog {
             title: "Push bookmark".to_string(),
             description: format!(
-                "`{name}` is not on {remote} yet. Push this bookmark (it is created there and tracked), then the tracked ones:"
+                "`{name}` is not on {shown_remote} yet. Push it as bookmark@remote (it is created there and tracked), then the other tracked bookmarks:"
             ),
             confirm_label: "Push".to_string(),
             input,
-            kind: PromptKind::PushBookmark { tab },
+            kind: PromptKind::PushBookmark { tab, remote },
         }));
     }
 
-    pub fn jj_push_bookmark(&mut self, name: String, cx: &mut Context<Self>) {
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            self.emit_toast("Enter a bookmark name".to_string(), true, cx);
-            return;
-        }
-        if !self
+    /// Push `name@remote` (or `name` to `default_remote`). Returns false
+    /// (with a toast) when the target is not valid, so the prompt can stay.
+    pub fn jj_push_bookmark_to(
+        &mut self,
+        target: &str,
+        default_remote: Option<String>,
+        and_tracked: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = target.trim();
+        let known = |remote: &str| self.snapshot.remotes.iter().any(|r| r.name == remote);
+        let (name, remote) = match target.rsplit_once('@') {
+            Some((name, remote)) if known(remote) => (name.to_string(), Some(remote.to_string())),
+            _ => (target.to_string(), default_remote),
+        };
+        let Some(remote) = remote else {
+            self.emit_toast(
+                "There are several remotes: write the bookmark as name@remote".to_string(),
+                true,
+                cx,
+            );
+            return false;
+        };
+        let local = self
             .snapshot
             .branches
             .iter()
-            .any(|b| !b.is_remote && b.name == name)
-        {
-            self.emit_toast(format!("There is no bookmark `{name}`"), true, cx);
-            return;
+            .find(|b| !b.is_remote && b.name == name);
+        match local {
+            None => {
+                self.emit_toast(format!("There is no local bookmark `{name}`"), true, cx);
+                return false;
+            }
+            Some(b) if b.conflict => {
+                self.emit_toast(
+                    format!("`{name}` is conflicted: resolve it before pushing"),
+                    true,
+                    cx,
+                );
+                return false;
+            }
+            Some(_) => {}
         }
-        let remote = self.jj_push_remote();
+        // A remote bookmark that exists but is not tracked: jj refuses to
+        // push over it until it is tracked.
+        let track = self
+            .jj_remote_bookmark(&name, &remote)
+            .is_some_and(|b| !b.tracked);
         self.run_op(
             "Push",
-            Op::Jj(JjOp::PushBookmark { name, remote }),
+            Op::Jj(JjOp::PushBookmark {
+                name,
+                remote: Some(remote),
+                track,
+                and_tracked,
+            }),
             false,
             cx,
         );
+        true
     }
 
+    /// Menu: push just this bookmark.
+    pub fn jj_push_bookmark(&mut self, name: String, cx: &mut Context<Self>) {
+        self.with_jj_push_remote(cx, move |this, remote, cx| {
+            this.jj_push_bookmark_to(&name, remote, false, cx);
+        });
+    }
+
+    /// Push a change (by change id, so a rewrite since the last refresh
+    /// pushes the current commit) under a generated `push-...` bookmark.
     pub fn jj_push_change(&mut self, rev: String, cx: &mut Context<Self>) {
-        let remote = self.jj_push_remote();
-        self.run_op(
-            "Push change",
-            Op::Jj(JjOp::PushChange { rev, remote }),
-            false,
-            cx,
-        );
+        self.with_jj_push_remote(cx, move |this, remote, cx| {
+            this.run_op(
+                "Push change",
+                Op::Jj(JjOp::PushChange { rev, remote }),
+                false,
+                cx,
+            );
+        });
     }
 
     fn prompt_push_upstream(&mut self, branch: String, cx: &mut Context<Self>) {

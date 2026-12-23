@@ -216,6 +216,9 @@ const BOOKMARK_TEMPLATE: &str = concat!(
     r#"if(normal_target, normal_target.commit_id().short(), "-") ++ "\t" ++ "#,
     r#"if(remote, "remote", "local") ++ "\t" ++ "#,
     r#"if(remote, remote, "") ++ "\t" ++ "#,
+    r#"if(remote && tracked, "tracked", "") ++ "\t" ++ "#,
+    r#"if(conflict, "conflict", "") ++ "\t" ++ "#,
+    // Last: a summary may contain tabs.
     r#"if(normal_target, normal_target.description().first_line(), "") ++ "\n""#,
 );
 
@@ -230,8 +233,8 @@ fn load_bookmarks(cwd: &Path, working_copy: &WorkingCopyInfo) -> Vec<Branch> {
     let wc_short: String = working_copy.commit_id.chars().take(12).collect();
     let mut branches = Vec::new();
     for line in raw.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 5 {
+        let fields: Vec<&str> = line.splitn(7, '\t').collect();
+        if fields.len() < 7 {
             continue;
         }
         let name = fields[0].trim();
@@ -253,7 +256,9 @@ fn load_bookmarks(cwd: &Path, working_copy: &WorkingCopyInfo) -> Vec<Branch> {
             is_current,
             is_remote,
             target,
-            summary: fields[4].trim().to_string(),
+            summary: fields[6].trim().to_string(),
+            tracked: fields[4] == "tracked",
+            conflict: fields[5] == "conflict",
         });
     }
     branches
@@ -540,6 +545,24 @@ pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     Ok(parse_commits(&raw, &working_copy))
 }
 
+/// The remote jj pushes to: `git.push` if set, else `origin` if there is
+/// one, else the only remote. None when that is ambiguous.
+pub fn push_remote(repo: &Repo, remotes: &[String]) -> Option<String> {
+    if let Ok(value) = jj_read(&repo.path, &["config", "get", "git.push"]) {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    if remotes.iter().any(|r| r == "origin") {
+        return Some("origin".to_string());
+    }
+    match remotes {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
 fn validate_remote_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
@@ -661,20 +684,46 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
         }
         JjOp::GitFetch => jj_combined(cwd, &["git", "fetch"]),
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),
-        JjOp::PushBookmark { name, remote } => {
+        JjOp::PushBookmark {
+            name,
+            remote,
+            track,
+            and_tracked,
+        } => {
+            let name = name.trim();
             validate_ref_name(name)?;
-            let mut args = vec!["git", "push", "--bookmark", name.trim()];
+            // jj reads these arguments as patterns: keep them literal.
+            if name.contains(['{', '}', '*', '?', '[', ']']) {
+                return Err(format!("Cannot push `{name}`: unsupported characters"));
+            }
+            let mut out = Vec::new();
+            if *track {
+                let remote = remote.as_deref().ok_or("No remote to track")?;
+                validate_remote_name(remote)?;
+                out.push(jj_combined(
+                    cwd,
+                    &["bookmark", "track", &format!("{name}@{remote}")],
+                )?);
+            }
+            let pattern = format!("exact:{name}");
+            let mut args = vec!["git", "push", "--bookmark", pattern.as_str()];
             let mut tracked = vec!["git", "push"];
             if let Some(remote) = remote {
                 validate_remote_name(remote)?;
                 args.extend(["--remote", remote.trim()]);
                 tracked.extend(["--remote", remote.trim()]);
             }
+            out.push(jj_combined(cwd, &args)?);
             // `--bookmark` cannot be combined with `--tracked`: push the
-            // bookmark, then everything tracked (it is tracked by now).
-            let first = jj_combined(cwd, &args)?;
-            let rest = jj_combined(cwd, &tracked)?;
-            Ok(format!("{first}\n{rest}").trim().to_string())
+            // others separately. The bookmark is pushed either way, so a
+            // failure here is reported, not raised.
+            if *and_tracked {
+                match jj_combined(cwd, &tracked) {
+                    Ok(rest) => out.push(rest),
+                    Err(err) => out.push(format!("Other tracked bookmarks were not pushed: {err}")),
+                }
+            }
+            Ok(out.join("\n").trim().to_string())
         }
         JjOp::PushChange { rev, remote } => {
             validate_rev(rev)?;

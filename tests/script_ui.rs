@@ -2496,6 +2496,10 @@ fn scripted_ui_jj_push_creates_new_bookmarks_and_changes() {
             &bare.path().display().to_string(),
         ],
     );
+    std::fs::write(repo.join("old.txt"), "old\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Old work"]);
+    // A local-only bookmark away from the working copy: Push leaves it be.
+    run_jj(&repo, &["bookmark", "create", "scratch", "-r", "@-"]);
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
     run_jj(&repo, &["commit", "-m", "First"]);
     run_jj(&repo, &["bookmark", "create", "feat", "-r", "@-"]);
@@ -2522,10 +2526,14 @@ fn scripted_ui_jj_push_creates_new_bookmarks_and_changes() {
     send("wait");
     // Push: `feat` is new, so Katana asks instead of pushing nothing.
     send("push");
+    send("wait");
     let overlay = send("state")["overlay"].clone();
     assert_eq!(overlay["title"], "Push bookmark", "{overlay}");
-    assert_eq!(overlay["value"], "feat");
-    send("dialog-submit");
+    assert_eq!(overlay["value"], "feat@origin");
+    // A bookmark that does not exist keeps the dialog open.
+    send("dialog-submit nope@origin");
+    assert_eq!(send("state")["overlay"]["title"], "Push bookmark");
+    send("dialog-submit feat@origin");
     send("wait");
     assert_eq!(
         remote_branches(&bare),
@@ -2551,12 +2559,42 @@ fn scripted_ui_jj_push_creates_new_bookmarks_and_changes() {
     send("refresh");
     send("wait");
     send("push");
-    assert_eq!(send("state")["overlay"]["type"], "none");
     send("wait");
-    let feat = git_cmd(&bare, &["log", "-1", "--format=%s", "feat"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&feat.stdout).trim(), "Second");
+    assert_eq!(send("state")["overlay"]["type"], "none");
+    let subject = |branch: &str| {
+        let out = git_cmd(&bare, &["log", "-1", "--format=%s", branch])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(subject("feat"), "Second");
+
+    // The menu's Push '<name>' pushes that bookmark only.
+    run_git(&bare, &["branch", "other", "feat"]);
+    send("fetch");
+    send("wait");
+    run_jj(&repo, &["bookmark", "track", "other@origin"]);
+    std::fs::write(repo.join("d.txt"), "d\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Fourth"]);
+    run_jj(&repo, &["bookmark", "set", "feat", "-r", "@-"]);
+    run_jj(&repo, &["bookmark", "set", "other", "-r", "@-"]);
+    send("refresh");
+    send("wait");
+    send("sidebar-menu branch:feat");
+    send("menu-run Push 'feat'");
+    send("wait");
+    assert_eq!(subject("feat"), "Fourth");
+    assert_eq!(subject("other"), "Second", "other bookmarks stay");
+
+    // An existing remote bookmark that is not tracked: tracked, then pushed.
+    run_jj(&repo, &["bookmark", "untrack", "other@origin"]);
+    send("refresh");
+    send("wait");
+    send("sidebar-menu branch:other");
+    send("menu-run Push 'other'");
+    send("wait");
+    assert_eq!(subject("other"), "Fourth", "{}", send("state")["toasts"]);
+    assert!(!remote_branches(&bare).contains(&"scratch".to_string()));
 
     // Push Change from the commit menu: a generated push- bookmark.
     std::fs::write(repo.join("c.txt"), "c\n").unwrap();
