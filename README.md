@@ -93,7 +93,8 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
 - Jujutsu rebase from the commit menu: **Rebase > This Change Onto...**
   (`-r`), **With Descendants Onto...** (`-s`) and **Its Branch Onto...**
   (`-b`) ask for a destination (a bookmark, change id or revset; `trunk()`
-  is pre-filled), and **Rebase Current Branch Here** runs
+  is pre-filled unless it would mean the root commit), and **Rebase Current
+  Branch Here** (not offered on the working copy's ancestors) runs
   `jj rebase -b @ --onto <this change>`. jj records conflicts instead of
   stopping; the result says when new ones appeared.
 - Commit message composer with multi-line textarea, `Ctrl+Enter` commit and

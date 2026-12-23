@@ -2531,9 +2531,18 @@ fn scripted_ui_jj_rebases_changes() {
     let side = id_of(&mut send, "Side");
     send(&format!("context-menu {}", b["id"].as_str().unwrap()));
     send("menu-run Rebase > This Change Onto...");
-    let overlay = send("state")["overlay"].clone();
+    // Opens after checking trunk(): with no remote main branch it would be
+    // the root commit, so it is not offered.
+    let started = Instant::now();
+    let overlay = loop {
+        let overlay = send("state")["overlay"].clone();
+        if overlay["type"] != "none" || started.elapsed() > Duration::from_secs(10) {
+            break overlay;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(overlay["title"], "Rebase", "{overlay}");
-    assert_eq!(overlay["value"], "trunk()");
+    assert_eq!(overlay["value"], "");
     send(&format!(
         "dialog-submit {}",
         side["change_id"].as_str().unwrap()
@@ -2542,12 +2551,19 @@ fn scripted_ui_jj_rebases_changes() {
     assert_eq!(parent_of("Bravo"), "Side", "{}", send("state")["toasts"]);
     assert_eq!(parent_of("Alpha"), "Root");
 
-    // Rebase Current Branch Here: the branch with @ (A's side: @ is B, now
-    // on Side) ... move A onto Side instead, from A's own menu, which
-    // conflicts on f.txt: the toast says so.
+    // Alpha (with descendants) onto Side: both change f.txt, so jj records a
+    // conflict, and the toast says so.
     let a = id_of(&mut send, "Alpha");
     send(&format!("context-menu {}", a["id"].as_str().unwrap()));
     send("menu-run Rebase > With Descendants Onto...");
+    let started = Instant::now();
+    while send("state")["overlay"]["type"] == "none" {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no rebase prompt"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     send(&format!(
         "dialog-submit {}",
         side["change_id"].as_str().unwrap()
@@ -2559,6 +2575,14 @@ fn scripted_ui_jj_rebases_changes() {
 
     // Rebase Current Branch Here (-b @): @ is Bravo, on Side; onto Alpha,
     // the part of @'s branch not already under Alpha (Bravo) moves.
+    // Not offered on an ancestor of @ (Side), where nothing would move.
+    let side_id = id_of(&mut send, "Side")["id"].as_str().unwrap().to_string();
+    let side_menu = send(&format!("context-menu {side_id}"));
+    assert!(
+        !side_menu.to_string().contains("Rebase Current Branch Here"),
+        "{side_menu}"
+    );
+    send("menu-close");
     let alpha = id_of(&mut send, "Alpha");
     send(&format!("context-menu {}", alpha["id"].as_str().unwrap()));
     send("menu-run Rebase Current Branch Here");

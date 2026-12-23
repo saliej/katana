@@ -540,6 +540,25 @@ pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     Ok(parse_commits(&raw, &working_copy))
 }
 
+/// Whether `trunk()` resolves to the root commit (no remote main branch).
+pub fn trunk_is_root(repo: &Repo) -> bool {
+    jj_read(
+        &repo.path,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            "trunk()",
+            "-T",
+            "commit_id ++ \"\\n\"",
+        ],
+    )
+    .is_ok_and(|out| {
+        let ids: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        ids.is_empty() || ids.iter().all(|id| id.bytes().all(|b| b == b'0'))
+    })
+}
+
 fn validate_remote_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {

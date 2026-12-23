@@ -136,12 +136,26 @@ pub struct MenuContext<'a> {
     pub current_branch: Option<&'a str>,
     /// The commit HEAD points at (git) or the working-copy commit (jj).
     pub head_id: Option<&'a str>,
+    /// jj: change ids shared by several visible commits (divergent), which
+    /// jj refuses as revisions: those commits are named by commit id.
+    pub divergent: &'a [String],
+    /// jj: the working copy's loaded ancestors (commit ids).
+    pub working_copy_ancestors: &'a std::collections::HashSet<String>,
+}
+
+/// jj: how to name `commit` in a command: its change id (which follows
+/// rewrites), or its commit id when the change id is divergent.
+fn jj_rev(commit: &Commit, divergent: &[String]) -> String {
+    match &commit.change_id {
+        Some(change) if !divergent.contains(change) => change.clone(),
+        _ => commit.id.clone(),
+    }
 }
 
 pub fn commit_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     match ctx.kind {
         VcsKind::Git => git_menu(commit, ctx),
-        VcsKind::Jj => jj_menu(commit),
+        VcsKind::Jj => jj_menu(commit, ctx),
     }
 }
 
@@ -494,7 +508,7 @@ fn git_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     entries
 }
 
-fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
+fn jj_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     for r in &commit.refs {
         let name = r.name.clone();
@@ -569,8 +583,10 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
         MenuAction::JjDuplicate(id.clone()),
     ));
     entries.push(MenuEntry::Separator);
-    let change = commit.change_id.clone().unwrap_or_else(|| id.clone());
-    if !commit.is_working_copy {
+    let change = jj_rev(commit, ctx.divergent);
+    // Not the working copy or one of its ancestors: there @'s branch
+    // would not move.
+    if !commit.is_working_copy && !ctx.working_copy_ancestors.contains(&commit.id) {
         entries.push(MenuEntry::item(
             "Rebase Current Branch Here",
             MenuAction::JjRebaseCurrentHere(change.clone()),
@@ -653,6 +669,26 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jj_names_divergent_changes_by_commit_id() {
+        use super::{Commit, jj_rev};
+        let commit = Commit {
+            id: "c0ffee".to_string(),
+            short_id: "c0ffee".to_string(),
+            change_id: Some("zyx".to_string()),
+            parents: Vec::new(),
+            author: String::new(),
+            author_email: String::new(),
+            date: String::new(),
+            summary: String::new(),
+            refs: Vec::new(),
+            is_working_copy: false,
+            conflicted: false,
+        };
+        assert_eq!(jj_rev(&commit, &[]), "zyx");
+        assert_eq!(jj_rev(&commit, &["zyx".to_string()]), "c0ffee");
+    }
+
     use super::*;
     use crate::vcs::RefLabel;
 
@@ -701,10 +737,13 @@ mod tests {
                 label("v1.0", RefKind::Tag),
             ],
         );
+        let no_ancestors = std::collections::HashSet::new();
         let ctx = MenuContext {
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("ffff"),
+            divergent: &[],
+            working_copy_ancestors: &no_ancestors,
         };
         let menu = commit_menu(&c, &ctx);
         let top = labels(&menu);
@@ -751,10 +790,13 @@ mod tests {
         let mut head_ref = label("main", RefKind::Branch);
         head_ref.is_head = true;
         let c = commit("abc", vec![head_ref]);
+        let no_ancestors = std::collections::HashSet::new();
         let ctx = MenuContext {
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("abc"),
+            divergent: &[],
+            working_copy_ancestors: &no_ancestors,
         };
         let menu = commit_menu(&c, &ctx);
         let merge = find_action(&menu, &["Merge into 'main'"]).unwrap();
@@ -763,10 +805,13 @@ mod tests {
         assert_eq!(labels(&main.submenu), ["# main", "Copy Branch Name"]);
 
         // Detached HEAD: actions name HEAD.
+        let no_ancestors = std::collections::HashSet::new();
         let ctx = MenuContext {
             kind: VcsKind::Git,
             current_branch: None,
             head_id: None,
+            divergent: &[],
+            working_copy_ancestors: &no_ancestors,
         };
         assert!(find_action(&commit_menu(&c, &ctx), &["Reset 'HEAD' to Here"]).is_some());
     }
@@ -827,10 +872,13 @@ mod tests {
     fn jj_menu_uses_jj_operations() {
         let mut c = commit("abc", vec![label("trunk", RefKind::Bookmark)]);
         c.change_id = Some("qpvuntsm".to_string());
+        let no_ancestors = std::collections::HashSet::new();
         let ctx = MenuContext {
             kind: VcsKind::Jj,
             current_branch: None,
             head_id: None,
+            divergent: &[],
+            working_copy_ancestors: &no_ancestors,
         };
         let menu = commit_menu(&c, &ctx);
         assert_eq!(
