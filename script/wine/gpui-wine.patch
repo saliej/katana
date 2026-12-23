@@ -1,0 +1,160 @@
+--- a/crates/gpui_platform_windows/src/direct_write.rs
++++ b/crates/gpui_platform_windows/src/direct_write.rs
+@@ -627,19 +627,39 @@
+                 )
+                 .log_err()
+         };
+-        let mut font = matching_fonts(&font_family_h)?;
++        // Wine returns E_NOTIMPL from GetMatchingFonts, so a failure falls
++        // through to the font family lookup below instead of returning.
++        let mut font = matching_fonts(&font_family_h);
+         let mut font_family_h = font_family_h;
+-        if unsafe { font.GetFontCount() } == 0
++        if font
++            .as_ref()
++            .is_some_and(|font| unsafe { font.GetFontCount() } == 0)
+             && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
+         {
+-            font = matching_fonts(&wws_family)?;
++            font = matching_fonts(&wws_family);
+             font_family_h = wws_family;
+         }
+-        let total_number = unsafe { font.GetFontCount() };
+-        for index in 0..total_number {
++        let mut faces: Vec<IDWriteFontFace3> = font
++            .iter()
++            .flat_map(|font| {
++                let total_number = unsafe { font.GetFontCount() };
++                (0..total_number).filter_map(move |index| unsafe {
++                    font.GetFontFaceReference(index)
++                        .log_err()?
++                        .CreateFontFace()
++                        .log_err()
++                })
++            })
++            .collect();
++        if faces.is_empty() {
++            // Wine stubs IDWriteFontSet::GetMatchingFonts; the font family API
++            // still works there.
++            faces.extend(unsafe {
++                legacy_matching_face(collection, &font_family_h, weight, style)
++            });
++        }
++        for font_face in faces {
+             let res = maybe!({
+-                let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
+-                let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
+                 let direct_write_features =
+                     Self::generate_font_features(factory, features).log_err()?;
+                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
+@@ -1984,6 +2004,36 @@
+ /// Returns the weight-stretch-style family name of the fonts in `fontset` whose
+ /// typographic family name is `typographic_family`.
+ ///
++/// Select a face through `IDWriteFontCollection::FindFamilyName`, for
++/// DirectWrite implementations without font set matching (Wine).
++unsafe fn legacy_matching_face(
++    collection: &IDWriteFontCollection1,
++    family: &HSTRING,
++    weight: FontWeight,
++    style: FontStyle,
++) -> Option<IDWriteFontFace3> {
++    unsafe {
++        let mut index = 0;
++        let mut exists = BOOL(0);
++        collection
++            .FindFamilyName(family, &mut index, &mut exists)
++            .log_err()?;
++        if !exists.as_bool() {
++            return None;
++        }
++        let font = collection
++            .GetFontFamily(index)
++            .log_err()?
++            .GetFirstMatchingFont(
++                font_weight_to_dwrite(weight),
++                DWRITE_FONT_STRETCH_NORMAL,
++                font_style_to_dwrite(style),
++            )
++            .log_err()?;
++        font.CreateFontFace().log_err()?.cast().log_err()
++    }
++}
++
+ /// `IDWriteFontSet::GetMatchingFonts` and text formats only match the
+ /// weight-stretch-style family name. A font with axes other than weight,
+ /// stretch and style, such as a variable font with a `MONO` axis, puts those
+--- a/crates/gpui_platform_windows/src/window/events.rs
++++ b/crates/gpui_platform_windows/src/window/events.rs
+@@ -985,9 +985,9 @@
+             .update(handle, new_dpi as u32, self.hide_title_bar)
+             .log_err();
+ 
+-        self.state
+-            .direct_manipulation
+-            .set_scale_factor(new_scale_factor);
++        if let Some(dm) = self.state.direct_manipulation.as_ref() {
++            dm.set_scale_factor(new_scale_factor);
++        }
+ 
+         if is_maximized {
+             // SAFETY: This is the live HWND receiving WM_DPICHANGED.
+@@ -1615,7 +1615,9 @@
+     }
+ 
+     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
+-        self.state.direct_manipulation.on_pointer_hit_test(wparam);
++        if let Some(dm) = self.state.direct_manipulation.as_ref() {
++            dm.on_pointer_hit_test(wparam);
++        }
+         None
+     }
+ 
+@@ -1643,9 +1645,12 @@
+         // SAFETY: `handle` is this live window, which is handling a message.
+         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+ 
+-        self.state.direct_manipulation.update();
++        let dm = self.state.direct_manipulation.as_ref();
++        if let Some(dm) = dm {
++            dm.update();
++        }
+ 
+-        let events = self.state.direct_manipulation.drain_events();
++        let events = dm.map(|dm| dm.drain_events()).unwrap_or_default();
+         if !events.is_empty() {
+             if let Some(mut func) = self.state.callbacks.input.take() {
+                 for event in events {
+@@ -1656,7 +1661,7 @@
+         }
+         // Direct Manipulation advances a touchpad gesture only when `update`
+         // runs, so keep requesting frames while a gesture or its inertia runs.
+-        if self.state.direct_manipulation.needs_updates() {
++        if dm.is_some_and(|dm| dm.needs_updates()) {
+             self.request_vsync_frame();
+         }
+ 
+--- a/crates/gpui_platform_windows/src/window.rs
++++ b/crates/gpui_platform_windows/src/window.rs
+@@ -176,7 +176,7 @@
+     hovered: Cell<bool>,
+     mouse_tracking: Cell<bool>,
+     last_visibility: Cell<Option<WindowVisibility>>,
+-    direct_manipulation: DirectManipulationHandler,
++    direct_manipulation: Option<DirectManipulationHandler>,
+ 
+     renderer: RefCell<GraphicsRenderer>,
+     /// Set when the next `draw_window` call must be treated as a forced
+@@ -252,8 +252,11 @@
+         let click_state = ClickState::new();
+         let caption_button_press = CaptionButtonPress::default();
+ 
++        // Wine has no Direct Manipulation; precision-touchpad gestures are
++        // optional, so fall back to plain wheel input without them.
+         let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor)
+-            .context("initializing Direct Manipulation")?;
++            .context("initializing Direct Manipulation")
++            .log_err();
+ 
+         Ok(Self {
+             frame: Cell::default(),

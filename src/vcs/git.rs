@@ -1,0 +1,1570 @@
+//! Git backend: talks to the `git` CLI.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use super::*;
+use crate::file_tree::{FileContent, MAX_VIEW_BYTES, classify};
+
+fn git_str(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    command_output(cwd, "git", &owned)
+}
+
+fn git_owned(cwd: &Path, args: &[String]) -> Result<String, String> {
+    command_output(cwd, "git", args)
+}
+
+fn git_combined(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    combined_output(cwd, "git", &owned)
+}
+
+/// A boolean setting in effect, if set (and not "merges"-style values,
+/// which count as true).
+fn config_flag(cwd: &Path, key: &str) -> Option<bool> {
+    let value = git_str(cwd, &["config", "--get", key]).ok()?;
+    Some(config::git_bool(&value) != Some(false))
+}
+
+/// Fetches prune deleted remote branches unless `fetch.prune` is false.
+fn prune_flag(cwd: &Path) -> &'static str {
+    if config_flag(cwd, "fetch.prune") == Some(false) {
+        "--no-prune"
+    } else {
+        "--prune"
+    }
+}
+
+fn has_head(cwd: &Path) -> bool {
+    git_str(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+}
+
+struct StatusInfo {
+    branch: String,
+    detached: bool,
+    oid: Option<String>,
+    upstream: Option<String>,
+    ahead: u32,
+    behind: u32,
+    files: Vec<ChangedFile>,
+}
+
+fn detect_in_progress(cwd: &Path) -> Option<InProgressKind> {
+    let raw = git_str(cwd, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    let dir = std::path::PathBuf::from(raw.trim());
+    if dir.join("rebase-apply/applying").exists() {
+        Some(InProgressKind::Am)
+    } else if dir.join("rebase-merge").is_dir() || dir.join("rebase-apply").is_dir() {
+        Some(InProgressKind::Rebase)
+    } else if dir.join("MERGE_HEAD").exists() {
+        Some(InProgressKind::Merge)
+    } else if dir.join("CHERRY_PICK_HEAD").exists() {
+        Some(InProgressKind::CherryPick)
+    } else if dir.join("REVERT_HEAD").exists() {
+        Some(InProgressKind::Revert)
+    } else {
+        None
+    }
+}
+
+fn read_status(cwd: &Path) -> Result<StatusInfo, String> {
+    let raw = git_str(
+        cwd,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "-uall",
+        ],
+    )?;
+    Ok(parse_status(&raw))
+}
+
+fn parse_status(raw: &str) -> StatusInfo {
+    let mut info = StatusInfo {
+        branch: String::new(),
+        detached: false,
+        oid: None,
+        upstream: None,
+        ahead: 0,
+        behind: 0,
+        files: Vec::new(),
+    };
+
+    let tokens: Vec<&str> = raw.split('\0').collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        index += 1;
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("# ") {
+            if let Some(v) = rest.strip_prefix("branch.oid ") {
+                if v != "(initial)" {
+                    info.oid = Some(v.to_string());
+                }
+            } else if let Some(v) = rest.strip_prefix("branch.head ") {
+                if v == "(detached)" {
+                    info.detached = true;
+                } else {
+                    info.branch = v.to_string();
+                }
+            } else if let Some(v) = rest.strip_prefix("branch.upstream ") {
+                info.upstream = Some(v.to_string());
+            } else if let Some(v) = rest.strip_prefix("branch.ab ") {
+                for part in v.split_whitespace() {
+                    if let Some(n) = part.strip_prefix('+') {
+                        info.ahead = n.parse().unwrap_or(0);
+                    } else if let Some(n) = part.strip_prefix('-') {
+                        info.behind = n.parse().unwrap_or(0);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(rest) = token.strip_prefix("1 ") {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let fields: Vec<&str> = rest.splitn(8, ' ').collect();
+            if fields.len() < 8 {
+                continue;
+            }
+            let xy = fields[0];
+            let path = fields[7].to_string();
+            let x = xy.chars().next().unwrap_or('.');
+            let y = xy.chars().nth(1).unwrap_or('.');
+            let staged = x != '.';
+            let unstaged = y != '.';
+            let status = if is_conflict(x, y) {
+                FileStatus::Conflicted
+            } else if y != '.' {
+                FileStatus::from_char(y)
+            } else {
+                FileStatus::from_char(x)
+            };
+            info.files.push(ChangedFile {
+                path,
+                orig_path: None,
+                status,
+                staged,
+                unstaged,
+            });
+        } else if let Some(rest) = token.strip_prefix("2 ") {
+            // With -z: `2 <XY> ... <path>\0<origPath>\0`; the original path is
+            // the next NUL-separated record and may contain tabs/newlines.
+            let fields: Vec<&str> = rest.splitn(9, ' ').collect();
+            if fields.len() < 9 {
+                continue;
+            }
+            let xy = fields[0];
+            let path = fields[8].to_string();
+            let orig = if index < tokens.len() {
+                let orig = tokens[index];
+                index += 1;
+                if orig.is_empty() {
+                    None
+                } else {
+                    Some(orig.to_string())
+                }
+            } else {
+                None
+            };
+            let x = xy.chars().next().unwrap_or('.');
+            let y = xy.chars().nth(1).unwrap_or('.');
+            let staged = x != '.';
+            let unstaged = y != '.';
+            let status = if is_conflict(x, y) {
+                FileStatus::Conflicted
+            } else if y == 'R' || x == 'R' {
+                FileStatus::Renamed
+            } else if y == 'C' || x == 'C' {
+                FileStatus::Copied
+            } else if y != '.' {
+                FileStatus::from_char(y)
+            } else {
+                FileStatus::from_char(x)
+            };
+            info.files.push(ChangedFile {
+                path,
+                orig_path: orig,
+                status,
+                staged,
+                unstaged,
+            });
+        } else if let Some(rest) = token.strip_prefix("u ") {
+            // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            let fields: Vec<&str> = rest.splitn(10, ' ').collect();
+            if fields.len() < 10 {
+                continue;
+            }
+            let xy = fields[0];
+            let x = xy.chars().next().unwrap_or('.');
+            let y = xy.chars().nth(1).unwrap_or('.');
+            info.files.push(ChangedFile {
+                path: fields[9].to_string(),
+                orig_path: None,
+                status: FileStatus::Conflicted,
+                staged: x != '.',
+                unstaged: y != '.',
+            });
+        } else if let Some(rest) = token.strip_prefix("? ") {
+            info.files.push(ChangedFile {
+                path: rest.to_string(),
+                orig_path: None,
+                status: FileStatus::Untracked,
+                staged: false,
+                unstaged: true,
+            });
+        } else if token.starts_with("! ") {
+            // Ignored entries are not shown.
+        }
+    }
+
+    info.files.sort_by(|a, b| a.path.cmp(&b.path));
+    info
+}
+
+fn is_conflict(x: char, y: char) -> bool {
+    matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D'))
+}
+
+fn parse_refs(decoration: &str, local_branches: &HashSet<String>) -> Vec<RefLabel> {
+    let mut refs = Vec::new();
+    for token in decoration.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(branch) = token.strip_prefix("HEAD -> ") {
+            refs.push(RefLabel {
+                name: branch.to_string(),
+                kind: RefKind::Branch,
+                is_head: true,
+            });
+        } else if token == "HEAD" {
+            refs.push(RefLabel {
+                name: "HEAD".to_string(),
+                kind: RefKind::Head,
+                is_head: true,
+            });
+        } else if let Some(tag) = token.strip_prefix("tag: ") {
+            refs.push(RefLabel {
+                name: tag.to_string(),
+                kind: RefKind::Tag,
+                is_head: false,
+            });
+        } else if token.starts_with("refs/") {
+            refs.push(RefLabel {
+                name: token.to_string(),
+                kind: RefKind::Other,
+                is_head: false,
+            });
+        } else if local_branches.contains(token) {
+            refs.push(RefLabel {
+                name: token.to_string(),
+                kind: RefKind::Branch,
+                is_head: false,
+            });
+        } else if token.contains('/') {
+            refs.push(RefLabel {
+                name: token.to_string(),
+                kind: RefKind::RemoteBranch,
+                is_head: false,
+            });
+        } else {
+            refs.push(RefLabel {
+                name: token.to_string(),
+                kind: RefKind::Other,
+                is_head: false,
+            });
+        }
+    }
+    refs
+}
+
+/// The history. A repository without commits has none; any other failure
+/// is an error (not an empty history).
+fn load_commits(
+    cwd: &Path,
+    local_branches: &HashSet<String>,
+    unborn: bool,
+    problems: &mut Vec<String>,
+) -> Result<Vec<Commit>, String> {
+    const FORMAT: &str = "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1e";
+    let raw = match git_str(
+        cwd,
+        &[
+            "--no-pager",
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--no-show-signature",
+            "--branches",
+            "--remotes",
+            "--tags",
+            "HEAD",
+            "--date-order",
+            "-n",
+            "600",
+            "--no-color",
+            FORMAT,
+        ],
+    ) {
+        Ok(raw) => raw,
+        Err(_) if unborn => return Ok(Vec::new()),
+        Err(err) => {
+            // One broken ref fails the whole walk: show HEAD's history and
+            // say what is missing.
+            let head = git_str(
+                cwd,
+                &[
+                    "--no-pager",
+                    "log",
+                    "--no-show-signature",
+                    "HEAD",
+                    "-n",
+                    "600",
+                    "--no-color",
+                    FORMAT,
+                ],
+            )
+            .map_err(|_| format!("Could not read the history: {err}"))?;
+            let first = err.lines().next().unwrap_or("").trim();
+            problems.push(format!(
+                "only the current branch's history is shown ({first})"
+            ));
+            head
+        }
+    };
+
+    Ok(parse_log_records(&raw, local_branches))
+}
+
+fn parse_log_records(raw: &str, local_branches: &HashSet<String>) -> Vec<Commit> {
+    let mut commits = Vec::new();
+    for record in raw.split('\x1e') {
+        let record = record.trim_matches(|c| c == '\n' || c == '\r');
+        if record.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = record.split('\x1f').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let id = fields[0].to_string();
+        let short_id = id.chars().take(7).collect::<String>();
+        let parents: Vec<String> = fields[1]
+            .split_whitespace()
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_string())
+            .collect();
+        let timestamp: i64 = fields[4].parse().unwrap_or(0);
+        let refs = parse_refs(fields[6], local_branches);
+        commits.push(Commit {
+            id,
+            short_id,
+            change_id: None,
+            parents,
+            author: fields[2].to_string(),
+            author_email: fields[3].to_string(),
+            date: format_unix_time(timestamp),
+            summary: fields[5].to_string(),
+            refs,
+            is_working_copy: false,
+            conflicted: false,
+        });
+    }
+    commits
+}
+
+fn load_remotes(cwd: &Path) -> Vec<RemoteInfo> {
+    let raw = git_str(cwd, &["remote", "-v"]).unwrap_or_default();
+    parse_remotes(&raw)
+}
+
+fn parse_remotes(raw: &str) -> Vec<RemoteInfo> {
+    let mut remotes: Vec<RemoteInfo> = Vec::new();
+    for line in raw.lines() {
+        // <name>\t<url> (fetch)  or  <name>\t<url> (push)
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let (url, kind) = match rest.rsplit_once(' ') {
+            Some((url, kind)) => (url, kind),
+            None => (rest, ""),
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let entry = match remotes.iter_mut().find(|r| r.name == name) {
+            Some(entry) => entry,
+            None => {
+                remotes.push(RemoteInfo {
+                    name: name.to_string(),
+                    fetch_url: String::new(),
+                    push_url: String::new(),
+                });
+                remotes.last_mut().expect("just pushed")
+            }
+        };
+        if kind == "(fetch)" {
+            entry.fetch_url = url.to_string();
+        } else if kind == "(push)" {
+            entry.push_url = url.to_string();
+        }
+    }
+    for remote in &mut remotes {
+        if remote.push_url.is_empty() {
+            remote.push_url = remote.fetch_url.clone();
+        }
+    }
+    remotes
+}
+
+fn load_branches(cwd: &Path) -> Result<Vec<Branch>, String> {
+    let mut branches = Vec::new();
+    let format =
+        "%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(subject)\t%(upstream:short)\t%(symref)";
+    {
+        let raw = git_str(cwd, &["branch", &format!("--format={format}")])?;
+        for line in raw.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 4 {
+                continue;
+            }
+            branches.push(Branch {
+                name: fields[0].to_string(),
+                is_current: fields[1].trim() == "*",
+                is_remote: false,
+                target: fields[2].to_string(),
+                summary: fields[3].to_string(),
+            });
+        }
+    }
+    {
+        let raw = git_str(cwd, &["branch", "-r", &format!("--format={format}")])?;
+        for line in raw.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 4 {
+                continue;
+            }
+            let name = fields[0].to_string();
+            // Symbolic remote HEAD refs (e.g. origin/HEAD) show up as the bare
+            // remote name with %(refname:short); skip them via %(symref).
+            let is_symref = fields.get(5).is_some_and(|s| !s.trim().is_empty());
+            if name.ends_with("/HEAD") || is_symref {
+                continue;
+            }
+            branches.push(Branch {
+                name,
+                is_current: false,
+                is_remote: true,
+                target: fields[2].to_string(),
+                summary: fields[3].to_string(),
+            });
+        }
+    }
+    Ok(branches)
+}
+
+fn load_tags(cwd: &Path) -> Result<Vec<String>, String> {
+    let format = "%(refname:short)\t%(objectname:short)\t%(subject)";
+    let raw = git_str(cwd, &["tag", "-l", &format!("--format={format}")])?;
+    Ok(raw
+        .lines()
+        .filter_map(|line| line.split('\t').next().map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+fn load_stashes(cwd: &Path) -> Result<Vec<Stash>, String> {
+    let raw = git_str(cwd, &["stash", "list", "--format=%gd\t%H\t%s"])?;
+    Ok(raw
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let id = parts.next().unwrap_or("");
+            let commit = parts.next().unwrap_or("");
+            let message = parts.next().unwrap_or("");
+            if id.is_empty() || commit.is_empty() {
+                None
+            } else {
+                Some(Stash {
+                    id: id.to_string(),
+                    message: message.to_string(),
+                    commit: commit.to_string(),
+                })
+            }
+        })
+        .collect())
+}
+
+/// The items of a list that loaded; for one that failed, none, and a note
+/// in `problems`.
+fn listed<T>(problems: &mut Vec<String>, what: &str, result: Result<Vec<T>, String>) -> Vec<T> {
+    result.unwrap_or_else(|err| {
+        let first = err.lines().next().unwrap_or("").trim().to_string();
+        problems.push(format!("could not list {what}: {first}"));
+        Vec::new()
+    })
+}
+
+pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
+    let cwd = &repo.path;
+    let status = read_status(cwd)?;
+    // Lists that fail to load are reported in the status note, not shown
+    // as empty without explanation.
+    let mut problems: Vec<String> = Vec::new();
+    let branches = listed(&mut problems, "branches", load_branches(cwd));
+    let local_branches: HashSet<String> = branches
+        .iter()
+        .filter(|b| !b.is_remote)
+        .map(|b| b.name.clone())
+        .collect();
+    let commits = load_commits(cwd, &local_branches, status.oid.is_none(), &mut problems)?;
+    let tags = listed(&mut problems, "tags", load_tags(cwd));
+    let stashes = listed(&mut problems, "stashes", load_stashes(cwd));
+    let remotes = load_remotes(cwd);
+
+    let head_label = if status.detached {
+        match &status.oid {
+            Some(oid) => format!("detached @ {}", oid.chars().take(7).collect::<String>()),
+            None => "(detached)".to_string(),
+        }
+    } else if !status.branch.is_empty() {
+        status.branch.clone()
+    } else if status.oid.is_none() {
+        "(no commits yet)".to_string()
+    } else {
+        "(unknown)".to_string()
+    };
+
+    let in_progress = detect_in_progress(cwd);
+    let conflicts = status
+        .files
+        .iter()
+        .filter(|f| f.status == FileStatus::Conflicted)
+        .count();
+    let mut notes = Vec::new();
+    if let Some(kind) = in_progress {
+        notes.push(format!("{}: resolve and continue or abort", kind.label()));
+    }
+    if conflicts > 0 {
+        notes.push(format!("{conflicts} conflicted file(s)"));
+    }
+    notes.extend(problems);
+    let status_note = if notes.is_empty() {
+        None
+    } else {
+        Some(notes.join("; "))
+    };
+
+    Ok(RepoSnapshot {
+        head_label,
+        head_id: status.oid,
+        head_change_id: None,
+        upstream: status.upstream,
+        ahead: status.ahead,
+        behind: status.behind,
+        commits,
+        files: status.files,
+        branches,
+        tags,
+        stashes,
+        operations: Vec::new(),
+        remotes,
+        status_note,
+        in_progress,
+        staged_stats: diff_numstat(cwd, true),
+        unstaged_stats: diff_numstat(cwd, false),
+    })
+}
+
+/// Per-path line counts of the index (`staged`) or working-tree changes.
+fn diff_numstat(cwd: &Path, staged: bool) -> std::collections::HashMap<String, LineStats> {
+    let mut args = vec!["--numstat", "-z", "--no-color"];
+    if staged {
+        args.insert(0, "--cached");
+    }
+    git_diff(cwd, &args)
+        .map(|raw| parse_numstat_z(&String::from_utf8_lossy(&raw)))
+        .unwrap_or_default()
+}
+
+/// Parse `git diff --numstat -z`: `added\tremoved\tpath\0`, or for renames
+/// `added\tremoved\t\0old\0new\0`. Binary files report `-` counts.
+fn parse_numstat_z(raw: &str) -> std::collections::HashMap<String, LineStats> {
+    let mut stats = std::collections::HashMap::new();
+    let mut fields = raw.split('\0');
+    while let Some(record) = fields.next() {
+        let mut parts = record.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            // Rename: the old and new paths follow as separate fields.
+            let _old = fields.next();
+            match fields.next() {
+                Some(new) => new.to_string(),
+                None => continue,
+            }
+        } else {
+            path.to_string()
+        };
+        stats.insert(
+            path,
+            LineStats {
+                added: added.parse().ok(),
+                removed: removed.parse().ok(),
+            },
+        );
+    }
+    stats
+}
+
+/// Run `git apply` on `patch`. The command runner gives commands no stdin,
+/// so the patch goes through a temporary file, removed afterwards.
+/// Apply a patch given as bytes (read by `git apply` from stdin, so no
+/// temporary file and no re-encoding).
+fn apply_patch(cwd: &Path, patch: &[u8], cached: bool, reverse: bool) -> Result<String, String> {
+    let mut args = vec!["apply".to_string(), "--whitespace=nowarn".to_string()];
+    if cached {
+        args.push("--cached".to_string());
+    }
+    if reverse {
+        args.push("--reverse".to_string());
+    }
+    command_output_with_input(cwd, "git", &args, patch)
+}
+
+pub fn commit_diff(repo: &Repo, commit: &Commit) -> Result<String, String> {
+    git_str(
+        &repo.path,
+        &[
+            "--no-pager",
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--format=",
+            "--patch",
+            "--find-renames",
+            "--no-color",
+            &commit.id,
+        ],
+    )
+}
+
+/// The changes saved in a stash (`commit` is the stash's commit id, so a
+/// shifted stash list cannot show the wrong one).
+pub fn stash_diff(repo: &Repo, commit: &str) -> Result<String, String> {
+    let base = [
+        "-c",
+        "core.quotePath=false",
+        "stash",
+        "show",
+        "-p",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    let mut with_untracked: Vec<&str> = base.to_vec();
+    with_untracked.extend(["--include-untracked", commit]);
+    // --include-untracked needs git 2.32; fall back without it.
+    git_str(&repo.path, &with_untracked).or_else(|_| {
+        let mut plain: Vec<&str> = base.to_vec();
+        plain.push(commit);
+        git_str(&repo.path, &plain)
+    })
+}
+
+pub fn commit_files(repo: &Repo, rev: &str) -> Result<Vec<String>, String> {
+    let out = git_str(&repo.path, &["ls-tree", "-r", "--name-only", "-z", rev])?;
+    Ok(out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+pub fn file_at(repo: &Repo, rev: &str, path: &str) -> Result<FileContent, String> {
+    let object = format!("{rev}:{path}");
+    // Check the size first so huge blobs are never read.
+    let size: u64 = git_str(&repo.path, &["cat-file", "-s", &object])?
+        .trim()
+        .parse()
+        .map_err(|_| format!("could not read the size of {path}"))?;
+    if size > MAX_VIEW_BYTES {
+        return Ok(FileContent::TooLarge(size));
+    }
+    let content = git_str(&repo.path, &["cat-file", "blob", &object])?;
+    Ok(classify(content.as_bytes()))
+}
+
+pub fn commit_message(repo: &Repo, commit: &Commit) -> Result<String, String> {
+    git_str(
+        &repo.path,
+        &[
+            "--no-pager",
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--format=%B",
+            "--no-color",
+            &commit.id,
+        ],
+    )
+}
+
+fn read_file_lossy(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.iter().take(8000).any(|b| *b == 0) {
+        return Ok(String::new());
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn synthesize_new_file_diff(rel: &str, content: &str) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
+    out.push_str("new file mode 100644\n");
+    out.push_str("--- /dev/null\n");
+    out.push_str(&format!("+++ b/{rel}\n"));
+    if content.is_empty() {
+        return out;
+    }
+    let line_count = content.lines().count();
+    out.push_str(&format!("@@ -0,0 +1,{line_count} @@\n"));
+    for line in content.lines() {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+const MAX_UNTRACKED_DIFF_BYTES: u64 = 1_048_576;
+
+/// Flags that keep diff output in the plain form Katana parses and applies,
+/// whatever the user's config says (`diff.external`, `diff.noprefix`,
+/// textconv drivers, `diff.mnemonicPrefix`). Diffs only shown (commits,
+/// stashes) keep textconv but use the rest.
+pub(crate) const PLAIN_DIFF_FLAGS: [&str; 4] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// `git diff` for working-tree changes, as raw bytes (hunks of it are fed
+/// back to `git apply`). Paths are literal, never globs.
+fn git_diff(cwd: &Path, extra: &[&str]) -> Result<Vec<u8>, String> {
+    let mut args: Vec<String> = vec![
+        "--no-pager".to_string(),
+        "--literal-pathspecs".to_string(),
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
+        "diff".to_string(),
+    ];
+    args.extend(PLAIN_DIFF_FLAGS.iter().map(|s| s.to_string()));
+    args.extend(extra.iter().map(|s| s.to_string()));
+    command_output_bytes(cwd, "git", &args)
+}
+
+pub fn working_file_diff(repo: &Repo, file: &ChangedFile) -> Result<Vec<u8>, String> {
+    let cwd = &repo.path;
+    if file.status == FileStatus::Untracked && !file.staged {
+        let full = cwd.join(&file.path);
+        let len = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+        if len > MAX_UNTRACKED_DIFF_BYTES {
+            // Emit a metadata notice (no hunk) so the UI does not render the
+            // placeholder as added file content.
+            return Ok(format!(
+                "diff --git a/{0} b/{0}\nnew file mode 100644\n--- /dev/null\n+++ b/{0}\nFile too large to preview: {1} bytes (limit {2} bytes)\n",
+                file.path, len, MAX_UNTRACKED_DIFF_BYTES
+            )
+            .into_bytes());
+        }
+        let content = read_file_lossy(&full)?;
+        if content.is_empty() && len > 0 {
+            return Ok(
+                format!("diff --git a/{0} b/{0}\nBinary file {0}\n", file.path).into_bytes(),
+            );
+        }
+        return Ok(synthesize_new_file_diff(&file.path, &content).into_bytes());
+    }
+
+    let path = file.path.as_str();
+    if file.staged && !file.unstaged {
+        return git_diff(cwd, &["--cached", "--patch", "--no-color", "--", path]);
+    }
+    if file.unstaged && !file.staged {
+        return git_diff(cwd, &["--patch", "--no-color", "--", path]);
+    }
+
+    // Both staged and unstaged changes: diff against HEAD when possible.
+    match git_diff(cwd, &["HEAD", "--patch", "--no-color", "--", path]) {
+        Ok(text) => Ok(text),
+        Err(_) => {
+            let staged = git_diff(cwd, &["--cached", "--patch", "--no-color", "--", path])
+                .unwrap_or_default();
+            let working = git_diff(cwd, &["--patch", "--no-color", "--", path]).unwrap_or_default();
+            let mut both = staged;
+            both.push(b'\n');
+            both.extend(working);
+            Ok(both)
+        }
+    }
+}
+
+/// Run a git command on exact paths: `--` ends the options and
+/// `--literal-pathspecs` stops `[id].tsx` or `*` from matching other files.
+fn run_paths(cwd: &Path, prefix: &[&str], paths: &[String]) -> Result<String, String> {
+    let mut args: Vec<String> = vec!["--literal-pathspecs".to_string()];
+    args.extend(prefix.iter().map(|s| s.to_string()));
+    args.push("--".to_string());
+    args.extend(paths.iter().cloned());
+    git_owned(cwd, &args)
+}
+
+pub fn blame(repo: &Repo, path: &str) -> Result<Vec<BlameLine>, String> {
+    let raw = git_str(
+        &repo.path,
+        &[
+            "--no-pager",
+            "--literal-pathspecs",
+            "-c",
+            "core.quotePath=false",
+            "blame",
+            "--line-porcelain",
+            "--",
+            path,
+        ],
+    )?;
+    Ok(parse_blame_porcelain(&raw))
+}
+
+fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
+    let mut lines = Vec::new();
+    let mut commit = String::new();
+    let mut author = String::new();
+    let mut timestamp: i64 = 0;
+    let mut line_no: u32 = 0;
+
+    for line in raw.lines() {
+        if let Some(content) = line.strip_prefix('\t') {
+            let uncommitted = commit.chars().all(|c| c == '0') && !commit.is_empty();
+            lines.push(BlameLine {
+                line_no,
+                commit: if uncommitted {
+                    "00000000".to_string()
+                } else {
+                    commit.chars().take(8).collect()
+                },
+                author: if uncommitted {
+                    "Not Committed Yet".to_string()
+                } else {
+                    author.clone()
+                },
+                date: if uncommitted {
+                    String::new()
+                } else {
+                    format_unix_time(timestamp)
+                },
+                content: content.to_string(),
+                uncommitted,
+            });
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let first = parts.next().unwrap_or("");
+        if (first.len() == 40 || first.len() == 64) && first.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            commit = first.to_string();
+            let _orig_line = parts.next();
+            line_no = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            author.clear();
+            timestamp = 0;
+        } else if let Some(value) = line.strip_prefix("author ") {
+            author = value.to_string();
+        } else if let Some(value) = line.strip_prefix("author-time ") {
+            timestamp = value.trim().parse().unwrap_or(0);
+        }
+    }
+    lines
+}
+
+pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
+    let raw = git_str(
+        &repo.path,
+        &[
+            "--no-pager",
+            "--literal-pathspecs",
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--no-show-signature",
+            "--follow",
+            "-n",
+            "300",
+            "--no-color",
+            "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1e",
+            "--",
+            path,
+        ],
+    )?;
+    let locals: HashSet<String> = load_branches(&repo.path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| !b.is_remote)
+        .map(|b| b.name)
+        .collect();
+    Ok(parse_log_records(&raw, &locals))
+}
+
+fn validate_remote_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Remote URL cannot be empty".to_string());
+    }
+    if url.starts_with('-') {
+        return Err(format!("Invalid remote URL `{url}`"));
+    }
+    Ok(())
+}
+
+fn stash_hash_at(cwd: &Path, index: usize) -> Result<String, String> {
+    let raw = git_str(cwd, &["stash", "list", "--format=%H"]).unwrap_or_default();
+    raw.lines()
+        .nth(index)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Stash #{index} not found"))
+}
+
+fn verify_stash(cwd: &Path, index: usize, expected: &Option<String>) -> Result<String, String> {
+    let actual = stash_hash_at(cwd, index)?;
+    if let Some(expected_id) = expected
+        && expected_id != &actual
+    {
+        return Err(format!(
+            "Stash #{index} changed since the list was loaded (expected {}, found {}); refresh and try again",
+            &expected_id[..expected_id.len().min(8)],
+            &actual[..actual.len().min(8)]
+        ));
+    }
+    Ok(actual)
+}
+
+/// Whether `dir` is, or holds, another repository (a `.git` entry at any
+/// depth), which deleting an untracked folder would destroy.
+fn contains_repository(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            // A huge tree: assume the worst rather than walk forever.
+            if seen > 200_000 {
+                return true;
+            }
+            if entry.file_name() == ".git" || entry.file_name() == ".jj" {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+fn paths_with_orig(path: &str, orig_path: &Option<String>) -> Vec<String> {
+    let mut paths = vec![path.to_string()];
+    if let Some(orig) = orig_path
+        && orig != path
+        && !orig.is_empty()
+    {
+        paths.push(orig.clone());
+    }
+    paths
+}
+
+pub fn run_shared(repo: &Repo, op: &SharedOp) -> Result<String, String> {
+    let cwd = &repo.path;
+    match op {
+        SharedOp::AddRemote { name, url } => {
+            validate_remote_name(name)?;
+            validate_remote_url(url)?;
+            git_str(cwd, &["remote", "add", "--", name.trim(), url.trim()])
+        }
+        SharedOp::RemoveRemote(name) => {
+            validate_remote_name(name)?;
+            git_str(cwd, &["remote", "remove", "--", name.trim()])
+        }
+        SharedOp::FetchRemote(name) => {
+            validate_remote_name(name)?;
+            git_combined(cwd, &["fetch", prune_flag(cwd), "--", name.trim()])
+        }
+        SharedOp::BranchAt { name, rev } => {
+            validate_ref_name(name)?;
+            validate_rev(rev)?;
+            git_str(cwd, &["branch", name.trim(), rev.trim()])
+        }
+        SharedOp::CreateTag { name, rev } => {
+            validate_ref_name(name)?;
+            validate_rev(rev)?;
+            git_str(cwd, &["tag", "--", name.trim(), rev.trim()])
+        }
+        SharedOp::DeleteTag(name) => {
+            validate_ref_name(name)?;
+            git_str(cwd, &["tag", "-d", "--", name.trim()])
+        }
+        SharedOp::CheckoutBranch(name) => {
+            let name = name.trim();
+            validate_ref_name(name)?;
+            let local_ref = format!("refs/heads/{name}");
+            if git_str(cwd, &["show-ref", "--verify", "--quiet", &local_ref]).is_ok() {
+                return git_str(cwd, &["switch", name]);
+            }
+            let remote_ref = format!("refs/remotes/{name}");
+            if git_str(cwd, &["show-ref", "--verify", "--quiet", &remote_ref]).is_ok() {
+                // Create (or switch to) a local branch tracking this remote
+                // branch instead of silently detaching HEAD.
+                let local = name.split_once('/').map(|(_, b)| b).unwrap_or(name);
+                validate_ref_name(local)?;
+                let local_ref = format!("refs/heads/{local}");
+                if git_str(cwd, &["show-ref", "--verify", "--quiet", &local_ref]).is_ok() {
+                    let upstream =
+                        git_str(cwd, &["for-each-ref", "--format=%(upstream)", &local_ref])
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                    if upstream != remote_ref {
+                        let upstream_label = if upstream.is_empty() {
+                            "no upstream".to_string()
+                        } else {
+                            upstream.clone()
+                        };
+                        return Err(format!(
+                            "Local branch `{local}` already exists ({upstream_label}); switch to it from the Branches list or rename it before tracking `{name}`"
+                        ));
+                    }
+                    let out = git_str(cwd, &["switch", local])?;
+                    let note = format!("Checked out local branch `{local}` tracking `{name}`");
+                    return Ok(if out.trim().is_empty() {
+                        note
+                    } else {
+                        // Toast summaries show the first line, so put the
+                        // explicit tracking note before git's stderr output.
+                        format!("{note}\n{out}")
+                    });
+                }
+                let out = git_str(cwd, &["switch", "-c", local, "--track", name])?;
+                let note = format!("Created local branch `{local}` tracking `{name}`");
+                return Ok(if out.trim().is_empty() {
+                    note
+                } else {
+                    format!("{note}\n{out}")
+                });
+            }
+            // `git switch` refuses pathspecs and reports an error for unknown
+            // refs, so there is no unsafe `checkout <path>` fallback.
+            git_str(cwd, &["switch", name])
+        }
+        SharedOp::CheckoutDetached(rev) => {
+            validate_rev(rev)?;
+            git_str(cwd, &["checkout", "--detach", rev.trim()])
+        }
+    }
+}
+
+pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
+    let cwd = &repo.path;
+    match op {
+        GitOp::Stage(paths) => {
+            if paths.is_empty() {
+                git_str(cwd, &["add", "-A"])
+            } else {
+                run_paths(cwd, &["add"], paths)
+            }
+        }
+        GitOp::Unstage(paths) => {
+            if paths.is_empty() {
+                unstage_all(cwd)
+            } else if has_head(cwd) {
+                run_paths(cwd, &["restore", "--staged"], paths)
+            } else {
+                let mut args = vec![
+                    "rm".to_string(),
+                    "--cached".to_string(),
+                    "-r".to_string(),
+                    "--quiet".to_string(),
+                    "--ignore-unmatch".to_string(),
+                    "--".to_string(),
+                ];
+                args.extend(paths.iter().cloned());
+                git_owned(cwd, &args)
+            }
+        }
+        GitOp::StageAll => git_str(cwd, &["add", "-A"]),
+        GitOp::UnstageAll => unstage_all(cwd),
+        GitOp::DiscardFile {
+            path,
+            orig_path,
+            untracked,
+        } => {
+            if *untracked {
+                let full = cwd.join(path.trim_end_matches('/'));
+                // symlink_metadata: a symlink (even a dangling one) is
+                // removed itself, never followed.
+                match std::fs::symlink_metadata(&full) {
+                    Err(_) => {}
+                    Ok(meta) if meta.is_dir() => {
+                        if contains_repository(&full) {
+                            return Err(format!(
+                                "`{path}` contains a separate Git repository; delete it outside Katana if you really mean to"
+                            ));
+                        }
+                        std::fs::remove_dir_all(&full)
+                            .map_err(|e| format!("failed to remove {}: {e}", full.display()))?;
+                    }
+                    Ok(_) => std::fs::remove_file(&full)
+                        .map_err(|e| format!("failed to remove {}: {e}", full.display()))?,
+                }
+                Ok(format!("Deleted untracked {path}"))
+            } else {
+                let paths = paths_with_orig(path, orig_path);
+                if has_head(cwd) {
+                    run_paths(cwd, &["restore", "--staged", "--worktree"], &paths)
+                } else {
+                    let _ = run_paths(
+                        cwd,
+                        &["rm", "--cached", "--quiet", "--ignore-unmatch"],
+                        &paths,
+                    );
+                    for candidate in &paths {
+                        let full = cwd.join(candidate);
+                        if full.is_file() {
+                            let _ = std::fs::remove_file(&full);
+                        }
+                    }
+                    Ok(format!("Discarded changes in {path}"))
+                }
+            }
+        }
+        GitOp::Commit { message, amend } => {
+            let mut args = vec!["commit".to_string(), "-m".to_string(), message.clone()];
+            if *amend {
+                args.push("--amend".to_string());
+            }
+            git_owned(cwd, &args)
+        }
+        GitOp::CreateBranch(name) => {
+            validate_ref_name(name)?;
+            git_str(cwd, &["switch", "-c", name.trim()])
+        }
+        GitOp::DeleteBranch(name) => {
+            validate_ref_name(name)?;
+            git_str(cwd, &["branch", "-D", "--", name.trim()])
+        }
+        GitOp::StashPush(message) => {
+            if message.trim().is_empty() {
+                git_str(cwd, &["stash", "push"])
+            } else {
+                git_str(cwd, &["stash", "push", "-m", message])
+            }
+        }
+        GitOp::StashPop { index, id } => {
+            let hash = verify_stash(cwd, *index, id)?;
+            let apply = git_str(cwd, &["stash", "apply", &hash])?;
+            // Re-verify before dropping in case the stash list changed while
+            // applying.
+            let current = stash_hash_at(cwd, *index)?;
+            if current != hash {
+                return Err(format!(
+                    "Applied stash {hash}, but stash list changed before it could be dropped"
+                ));
+            }
+            git_str(cwd, &["stash", "drop", &format!("stash@{{{index}}}")])?;
+            Ok(apply)
+        }
+        GitOp::StashDrop { index, id } => {
+            verify_stash(cwd, *index, id)?;
+            git_str(cwd, &["stash", "drop", &format!("stash@{{{index}}}")])
+        }
+        GitOp::StashApply { index, id } => {
+            let hash = verify_stash(cwd, *index, id)?;
+            git_str(cwd, &["stash", "apply", &hash])
+        }
+        GitOp::StashClear => git_str(cwd, &["stash", "clear"]),
+        GitOp::Fetch => git_combined(cwd, &["fetch", "--all", prune_flag(cwd)]),
+        // With pull.rebase set, git rebases as configured; otherwise Pull
+        // only fast-forwards.
+        GitOp::Pull => {
+            if config_flag(cwd, "pull.rebase").unwrap_or(false) {
+                git_combined(cwd, &["pull"])
+            } else {
+                git_combined(cwd, &["pull", "--ff-only"])
+            }
+        }
+        GitOp::Push => git_combined(cwd, &["push"]),
+        GitOp::WriteCommitGraph => config::rebuild_commit_graph(repo),
+        GitOp::PruneRemote(name) => {
+            validate_remote_name(name)?;
+            git_str(cwd, &["remote", "prune", "--", name.trim()])
+        }
+        GitOp::CherryPick(rev) => {
+            validate_rev(rev)?;
+            git_str(cwd, &["cherry-pick", rev.trim()])
+        }
+        GitOp::ApplyPatch {
+            patch,
+            cached,
+            reverse,
+        } => apply_patch(cwd, patch, *cached, *reverse),
+        GitOp::Revert(rev) => {
+            validate_rev(rev)?;
+            git_str(cwd, &["revert", "--no-edit", rev.trim()])
+        }
+        GitOp::Reset { rev, mode } => {
+            validate_rev(rev)?;
+            match mode {
+                ResetMode::Soft => git_str(cwd, &["reset", "--soft", rev.trim()]),
+                ResetMode::Mixed => git_str(cwd, &["reset", "--mixed", rev.trim()]),
+                ResetMode::Hard => git_str(cwd, &["reset", "--hard", rev.trim()]),
+            }
+        }
+        GitOp::Merge(rev) => {
+            validate_rev(rev)?;
+            git_str(cwd, &["merge", "--no-edit", rev.trim()])
+        }
+        GitOp::Rebase(rev) => {
+            validate_rev(rev)?;
+            git_str(cwd, &["rebase", rev.trim()])
+        }
+        GitOp::ContinueOperation(kind) => match kind {
+            InProgressKind::Merge => git_str(cwd, &["merge", "--continue"]),
+            InProgressKind::Rebase => git_str(cwd, &["rebase", "--continue"]),
+            InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--continue"]),
+            InProgressKind::Revert => git_str(cwd, &["revert", "--continue"]),
+            InProgressKind::Am => git_str(cwd, &["am", "--continue"]),
+        },
+        GitOp::AbortOperation(kind) => match kind {
+            InProgressKind::Merge => git_str(cwd, &["merge", "--abort"]),
+            InProgressKind::Rebase => git_str(cwd, &["rebase", "--abort"]),
+            InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--abort"]),
+            InProgressKind::Revert => git_str(cwd, &["revert", "--abort"]),
+            InProgressKind::Am => git_str(cwd, &["am", "--abort"]),
+        },
+        GitOp::SkipOperation(kind) => match kind {
+            InProgressKind::Rebase => git_str(cwd, &["rebase", "--skip"]),
+            InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--skip"]),
+            InProgressKind::Revert => git_str(cwd, &["revert", "--skip"]),
+            InProgressKind::Am => git_str(cwd, &["am", "--skip"]),
+            InProgressKind::Merge => {
+                Err("Skip is not supported for a merge in progress".to_string())
+            }
+        },
+    }
+}
+
+fn unstage_all(cwd: &Path) -> Result<String, String> {
+    if has_head(cwd) {
+        git_str(cwd, &["reset", "--quiet"])
+    } else {
+        git_str(
+            cwd,
+            &["rm", "--cached", "-r", "--quiet", "--ignore-unmatch", "."],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain_v2_status_entries_and_branch_metadata() {
+        // `git status --porcelain=v2 -z` separates every record (and the
+        // original path of renames) with NUL bytes.
+        let raw = [
+            "# branch.oid 0123456789abcdef",
+            "# branch.head main",
+            "# branch.upstream origin/main",
+            "# branch.ab +2 -3",
+            "1 .M N... 100644 100644 100644 h1 h2 a.txt",
+            "1 M. N... 100644 100644 100644 h1 h2 b.txt",
+            "1 MM N... 100644 100644 100644 h1 h2 my file.txt",
+            "2 R. N... 100644 100644 100644 h1 h2 R100 renamed.txt",
+            "old.txt",
+            "u UU N... 100644 100644 100644 100644 h1 h2 h3 conflicted.txt",
+            "1 AA N... 100644 100644 100644 h1 h2 added-both.txt",
+            "? untracked.txt",
+            "! ignored.log",
+            "",
+        ]
+        .join("\0");
+
+        let info = parse_status(&raw);
+        assert!(!info.detached);
+        assert_eq!(info.branch, "main");
+        assert_eq!(info.oid.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(info.upstream.as_deref(), Some("origin/main"));
+        assert_eq!((info.ahead, info.behind), (2, 3));
+
+        assert_eq!(info.files.len(), 7);
+        let by_path = |path: &str| {
+            info.files
+                .iter()
+                .find(|f| f.path == path)
+                .unwrap_or_else(|| panic!("missing file {path}"))
+        };
+
+        let a = by_path("a.txt");
+        assert_eq!(a.status, FileStatus::Modified);
+        assert!(!a.staged && a.unstaged);
+
+        let b = by_path("b.txt");
+        assert_eq!(b.status, FileStatus::Modified);
+        assert!(b.staged && !b.unstaged);
+
+        // Paths with spaces must survive the field splitting intact.
+        let spaced = by_path("my file.txt");
+        assert!(spaced.staged && spaced.unstaged);
+        assert_eq!(spaced.status, FileStatus::Modified);
+
+        let renamed = by_path("renamed.txt");
+        assert_eq!(renamed.status, FileStatus::Renamed);
+        assert_eq!(renamed.orig_path.as_deref(), Some("old.txt"));
+        assert!(renamed.staged && !renamed.unstaged);
+
+        let conflicted = by_path("conflicted.txt");
+        assert_eq!(conflicted.status, FileStatus::Conflicted);
+        assert!(conflicted.staged && conflicted.unstaged);
+
+        let added_both = by_path("added-both.txt");
+        assert_eq!(added_both.status, FileStatus::Conflicted);
+
+        let untracked = by_path("untracked.txt");
+        assert_eq!(untracked.status, FileStatus::Untracked);
+        assert!(!untracked.staged && untracked.unstaged);
+
+        assert!(info.files.iter().all(|f| f.path != "ignored.log"));
+
+        let paths: Vec<&str> = info.files.iter().map(|f| f.path.as_str()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted);
+    }
+
+    #[test]
+    fn parses_special_character_paths_without_c_quoting() {
+        let raw = [
+            "# branch.head main",
+            "1 .M N... 100644 100644 100644 h1 h2 a\"b\\c.txt",
+            "2 R. N... 100644 100644 100644 h1 h2 R100 new\ttab.txt",
+            "old\tname.txt",
+            "? question\"untracked",
+            "",
+        ]
+        .join("\0");
+        let info = parse_status(&raw);
+        assert_eq!(info.files.len(), 3);
+        let renamed = info
+            .files
+            .iter()
+            .find(|f| f.status == FileStatus::Renamed)
+            .expect("renamed file");
+        assert_eq!(renamed.path, "new\ttab.txt");
+        assert_eq!(renamed.orig_path.as_deref(), Some("old\tname.txt"));
+        assert!(info.files.iter().any(|f| f.path == "a\"b\\c.txt"));
+        assert!(info.files.iter().any(|f| f.path == "question\"untracked"));
+    }
+
+    #[test]
+    fn parses_detached_and_unborn_branch_headers() {
+        let detached = parse_status("# branch.oid deadbeef\0# branch.head (detached)\0");
+        assert!(detached.detached);
+        assert_eq!(detached.branch, "");
+        assert_eq!(detached.oid.as_deref(), Some("deadbeef"));
+        assert!(detached.files.is_empty());
+
+        let unborn = parse_status("# branch.oid (initial)\0# branch.head main\0");
+        assert!(!unborn.detached);
+        assert_eq!(unborn.branch, "main");
+        assert_eq!(unborn.oid, None);
+    }
+
+    #[test]
+    fn parses_decorations_into_typed_refs() {
+        let locals: HashSet<String> = ["main", "feature/x"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let refs = parse_refs(
+            "HEAD -> main, tag: v1.0, origin/main, feature/x, refs/notes/commits",
+            &locals,
+        );
+        assert_eq!(refs.len(), 5);
+        assert_eq!(
+            (refs[0].name.as_str(), refs[0].kind, refs[0].is_head),
+            ("main", RefKind::Branch, true)
+        );
+        assert_eq!(
+            (refs[1].name.as_str(), refs[1].kind, refs[1].is_head),
+            ("v1.0", RefKind::Tag, false)
+        );
+        assert_eq!(
+            (refs[2].name.as_str(), refs[2].kind, refs[2].is_head),
+            ("origin/main", RefKind::RemoteBranch, false)
+        );
+        // Local branches containing a slash must not be mistaken for remotes.
+        assert_eq!(
+            (refs[3].name.as_str(), refs[3].kind, refs[3].is_head),
+            ("feature/x", RefKind::Branch, false)
+        );
+        assert_eq!(refs[4].kind, RefKind::Other);
+
+        let detached = parse_refs("HEAD, tag: v2", &locals);
+        assert_eq!(
+            (
+                detached[0].name.as_str(),
+                detached[0].kind,
+                detached[0].is_head
+            ),
+            ("HEAD", RefKind::Head, true)
+        );
+        assert!(parse_refs("", &locals).is_empty());
+    }
+
+    #[test]
+    fn parses_sha256_blame_header() {
+        let id = "0123456789abcdef".repeat(4);
+        let raw = [
+            format!("{id} 1 1 1"),
+            "author Alice".to_string(),
+            "author-time 1700000000".to_string(),
+            "filename big.txt".to_string(),
+            "\tcontent".to_string(),
+        ]
+        .join("\n");
+        let lines = parse_blame_porcelain(&raw);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].commit, &id[..8]);
+        assert_eq!(lines[0].content, "content");
+        assert_eq!(lines[0].author, "Alice");
+    }
+
+    #[test]
+    fn parses_remote_urls_and_push_url_overrides() {
+        let raw = [
+            "origin\thttps://example.com/repo.git (fetch)",
+            "origin\thttps://example.com/repo.git (push)",
+            "upstream\tgit@example.com:org/repo.git (fetch)",
+            "upstream\tssh://git@example.com/org/repo.git (push)",
+        ]
+        .join("\n");
+        let remotes = parse_remotes(&raw);
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].name, "origin");
+        assert_eq!(remotes[0].fetch_url, "https://example.com/repo.git");
+        assert_eq!(remotes[0].push_url, "https://example.com/repo.git");
+        assert_eq!(remotes[1].name, "upstream");
+        assert_eq!(remotes[1].fetch_url, "git@example.com:org/repo.git");
+        assert_eq!(remotes[1].push_url, "ssh://git@example.com/org/repo.git");
+
+        // A fetch-only entry mirrors its URL as push URL.
+        let single = parse_remotes("fork\thttps://example.com/fork.git (fetch)\n");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].push_url, "https://example.com/fork.git");
+
+        // URLs are kept as configured (they are used); display redacts.
+        let secret = parse_remotes("private\thttps://user:token@example.com/private.git (fetch)\n");
+        assert_eq!(
+            secret[0].fetch_url,
+            "https://user:token@example.com/private.git"
+        );
+        assert_eq!(
+            secret[0].shown_fetch_url(),
+            "https://user:***@example.com/private.git"
+        );
+
+        assert!(parse_remotes("").is_empty());
+    }
+
+    #[test]
+    fn parses_numstat_including_renames_and_binaries() {
+        let raw = concat!(
+            "3\t1\tsrc/a.rs\0",
+            "-\t-\tlogo.png\0",
+            "2\t0\t\0old.rs\0new name.rs\0",
+        );
+        let stats = parse_numstat_z(raw);
+        assert_eq!(
+            stats["src/a.rs"],
+            LineStats {
+                added: Some(3),
+                removed: Some(1)
+            }
+        );
+        assert_eq!(stats["logo.png"], LineStats::default());
+        assert_eq!(stats["new name.rs"].added, Some(2));
+        assert_eq!(stats.len(), 3);
+    }
+
+    #[test]
+    fn parses_blame_porcelain_entries() {
+        let raw = [
+            "0123456789abcdef0123456789abcdef01234567 1 2 1",
+            "author Alice",
+            "author-mail <alice@example.com>",
+            "author-time 1700000000",
+            "author-tz +0000",
+            "committer Alice",
+            "committer-time 1700000000",
+            "summary base",
+            "filename notes.txt",
+            "\tfirst line",
+            "0000000000000000000000000000000000000000 2 3 1",
+            "author Not Committed Yet",
+            "author-time 1700000100",
+            "summary work in progress",
+            "filename notes.txt",
+            "\tsecond line",
+        ]
+        .join("\n");
+        let lines = parse_blame_porcelain(&raw);
+        assert_eq!(lines.len(), 2);
+
+        let first = &lines[0];
+        assert_eq!(first.line_no, 2);
+        assert_eq!(first.commit, "01234567");
+        assert_eq!(first.author, "Alice");
+        assert_eq!(first.date, format_unix_time(1_700_000_000));
+        assert_eq!(first.content, "first line");
+        assert!(!first.uncommitted);
+
+        let second = &lines[1];
+        assert_eq!(second.line_no, 3);
+        assert_eq!(second.commit, "00000000");
+        assert_eq!(second.author, "Not Committed Yet");
+        assert_eq!(second.date, "");
+        assert_eq!(second.content, "second line");
+        assert!(second.uncommitted);
+    }
+}

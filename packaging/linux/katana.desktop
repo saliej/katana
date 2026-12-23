@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Katana
+GenericName=Git and Jujutsu client
+Comment=A fast, modern Git and Jujutsu client with tabbed repositories
+Exec=katana %F
+Icon=katana
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=katana

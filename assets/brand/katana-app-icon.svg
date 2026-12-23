@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="Katana app icon">
+  <defs>
+    <linearGradient id="bg" x1="160" y1="96" x2="880" y2="944" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#151B26"/>
+      <stop offset="1" stop-color="#07090D"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0" cy="0" r="1" gradientTransform="translate(440 410) rotate(52) scale(360)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F05254"/>
+      <stop offset="1" stop-color="#C42F3A"/>
+    </radialGradient>
+    <linearGradient id="blade" x1="330" y1="700" x2="748" y2="286" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D8D2C6"/>
+      <stop offset=".35" stop-color="#FBF8F1"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="guard" x1="300" y1="700" x2="430" y2="570" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#CFC8BA"/>
+      <stop offset="1" stop-color="#F4F0E7"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000" flood-opacity=".35"/>
+    </filter>
+  </defs>
+
+  <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1022" height="1022" rx="223" stroke="#FFFFFF" stroke-opacity=".06" stroke-width="2"/>
+
+  <circle cx="500" cy="502" r="250" fill="url(#sun)"/>
+  <circle cx="500" cy="502" r="250" stroke="#FFFFFF" stroke-opacity=".08" stroke-width="3"/>
+
+  <!-- the blade cuts a clean gap through the sun -->
+  <path d="M342 672C456 594 586 486 742 292" stroke="#0A0D13" stroke-width="82" stroke-linecap="butt"/>
+  <path d="M342 672C456 594 586 486 742 292L756 278C648 386 516 508 320 726Z" fill="url(#blade)"/>
+
+  <!-- handle -->
+  <path d="M356 663 292 727" stroke="#080B10" stroke-width="84" stroke-linecap="round"/>
+  <path d="M356 663 292 727" stroke="#454D5C" stroke-width="58" stroke-linecap="round"/>
+  <path d="M338 681 312 707" stroke="#D8D2C6" stroke-opacity=".22" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- tsuba: a guard disc, turned across the blade -->
+  <ellipse cx="356" cy="663" rx="65" ry="21" transform="rotate(45 356 663)" fill="#0A0D13" stroke="#0A0D13" stroke-width="20"/>
+  <ellipse cx="356" cy="663" rx="65" ry="21" transform="rotate(45 356 663)" fill="url(#guard)" stroke="#0A0D13" stroke-width="7"/>
+</svg>

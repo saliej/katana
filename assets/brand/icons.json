@@ -1,0 +1,154 @@
+{
+  "name": "Katana",
+  "version": "1.0.0",
+  "format": "svg",
+  "grid": 24,
+  "viewBox": "0 0 24 24",
+  "stroke": 1.7,
+  "license": "MIT",
+  "sprite": "katana-sprite.svg",
+  "mark": "katana-mark.svg",
+  "appIcon": "katana-app-icon.svg",
+  "icons": [
+    {
+      "name": "branch",
+      "label": "Branch",
+      "file": "icons/branch.svg",
+      "keywords": [
+        "fork",
+        "checkout",
+        "head"
+      ]
+    },
+    {
+      "name": "commit",
+      "label": "Commit",
+      "file": "icons/commit.svg",
+      "keywords": [
+        "snapshot",
+        "node",
+        "revision"
+      ]
+    },
+    {
+      "name": "merge",
+      "label": "Merge",
+      "file": "icons/merge.svg",
+      "keywords": [
+        "join",
+        "combine",
+        "integration"
+      ]
+    },
+    {
+      "name": "pull-request",
+      "label": "Pull request",
+      "file": "icons/pull-request.svg",
+      "keywords": [
+        "proposal",
+        "review",
+        "merge request"
+      ]
+    },
+    {
+      "name": "diff",
+      "label": "Diff",
+      "file": "icons/diff.svg",
+      "keywords": [
+        "changes",
+        "patch",
+        "compare"
+      ]
+    },
+    {
+      "name": "history",
+      "label": "History",
+      "file": "icons/history.svg",
+      "keywords": [
+        "log",
+        "timeline",
+        "reflog"
+      ]
+    },
+    {
+      "name": "tag",
+      "label": "Tag",
+      "file": "icons/tag.svg",
+      "keywords": [
+        "release",
+        "version",
+        "label"
+      ]
+    },
+    {
+      "name": "stash",
+      "label": "Stash",
+      "file": "icons/stash.svg",
+      "keywords": [
+        "shelve",
+        "park",
+        "layers"
+      ]
+    },
+    {
+      "name": "remote",
+      "label": "Remote",
+      "file": "icons/remote.svg",
+      "keywords": [
+        "cloud",
+        "origin",
+        "upstream"
+      ]
+    },
+    {
+      "name": "push",
+      "label": "Push",
+      "file": "icons/push.svg",
+      "keywords": [
+        "upload",
+        "publish",
+        "send"
+      ]
+    },
+    {
+      "name": "pull",
+      "label": "Pull",
+      "file": "icons/pull.svg",
+      "keywords": [
+        "download",
+        "fetch",
+        "receive"
+      ]
+    },
+    {
+      "name": "conflict",
+      "label": "Conflict",
+      "file": "icons/conflict.svg",
+      "keywords": [
+        "crossed swords",
+        "warning",
+        "resolve"
+      ]
+    },
+    {
+      "name": "repository",
+      "label": "Repository",
+      "file": "icons/repository.svg",
+      "keywords": [
+        "repo",
+        "project",
+        "book"
+      ]
+    },
+    {
+      "name": "issue",
+      "label": "Issue",
+      "file": "icons/issue.svg",
+      "keywords": [
+        "bug",
+        "ticket",
+        "task"
+      ]
+    }
+  ]
+}

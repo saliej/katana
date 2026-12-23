@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" role="img" aria-label="Katana — Merge">
+  <title>Katana — Merge</title>
+  <g stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5.8 4.3v3.2c0 5.5 2.9 9.9 6.4 9.9H19"/><path d="M18.2 4.3v3.1c0 4.8-2.6 8.2-6 10"/><circle cx="5.8" cy="4.3" r="1.85" fill="currentColor" stroke="none"/><circle cx="18.2" cy="4.3" r="1.85" fill="currentColor" stroke="none"/><circle cx="12.2" cy="17.4" r="1.85" fill="currentColor" stroke="none"/>
+  </g>
+</svg>

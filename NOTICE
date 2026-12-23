@@ -1,0 +1,8 @@
+Katana bundles the following fonts under the SIL Open Font License 1.1:
+
+- IBM Plex Sans (c) IBM Corp.
+- Lilex (c) Mikalai Varabyou
+
+These font files are copied from the GPUI repository's assets/fonts directory.
+The GPUI view_example editor code in src/ui/editor.rs is adapted from GPUI
+(Apache-2.0).

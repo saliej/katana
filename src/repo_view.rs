@@ -1,0 +1,2640 @@
+//! Per-repository view state, background operations and events.
+
+use std::collections::{HashMap, HashSet};
+
+use futures::StreamExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::*;
+
+use crate::context_menu::{MenuAction, MenuContext, MenuEntry};
+use crate::diff::DiffFile;
+use crate::diff::{self, DiffLine, GraphRow};
+use crate::file_tree::{FileContent, FileTree, TreeRow};
+use crate::settings::{DetailPosition, DetailTab, Settings};
+use crate::sidebar_tree::{self, SidebarInput, SidebarItem, SidebarRow};
+use crate::ui::{self, Editor};
+use crate::vcs::{
+    self, ChangedFile, Commit, FileStatus, GitOp, InProgressKind, JjOp, Op, Repo, RepoSnapshot,
+    ResetMode, SharedOp, VcsKind,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    /// All commits (the default view).
+    History,
+    /// Local (working-copy) changes.
+    Changes,
+    /// Remote management.
+    Remotes,
+    /// The selected stash (git) or the operation log (jj).
+    Stashes,
+    /// Repository Settings (author, signing, remotes, workflow).
+    Settings,
+}
+
+impl Section {
+    pub fn label(self, kind: VcsKind) -> &'static str {
+        match (self, kind) {
+            (Section::History, VcsKind::Git) => "All Commits",
+            (Section::History, VcsKind::Jj) => "Log",
+            (Section::Changes, VcsKind::Git) => "Local Changes",
+            (Section::Changes, VcsKind::Jj) => "Working Copy",
+            (Section::Remotes, _) => "Remotes",
+            (Section::Stashes, VcsKind::Jj) => "Operation Log",
+            (Section::Stashes, VcsKind::Git) => "Stashes",
+            (Section::Settings, _) => "Repository Settings",
+        }
+    }
+
+    pub fn icon(self, kind: VcsKind) -> ui::Icon {
+        match (self, kind) {
+            (Section::History, _) => ui::Icon::History,
+            (Section::Changes, _) => ui::Icon::Diff,
+            (Section::Remotes, _) => ui::Icon::Remote,
+            (Section::Stashes, VcsKind::Jj) => ui::Icon::History,
+            (Section::Stashes, VcsKind::Git) => ui::Icon::Stash,
+            (Section::Settings, _) => ui::Icon::Settings,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CommitDetail {
+    pub commit_id: String,
+    /// The full commit message (summary and body).
+    pub message: String,
+    /// The body parsed as Markdown.
+    pub body_markdown: Rc<Vec<crate::markdown::Block>>,
+    pub lines: Rc<Vec<DiffLine>>,
+    /// The diff's per-file sections (the Changes tab's file list).
+    pub files: Rc<Vec<DiffFile>>,
+}
+
+/// The Changes tab's selected file: its slice of the commit diff.
+pub(crate) struct ChangeView {
+    pub commit_id: String,
+    pub index: usize,
+    pub lines: Rc<Vec<DiffLine>>,
+    pub list: DiffLists,
+}
+
+/// The Files tab: the selected commit's tree and the file being viewed.
+pub(crate) struct CommitFilesState {
+    pub commit_id: String,
+    pub tree: Option<Rc<FileTree>>,
+    pub error: Option<String>,
+    pub expanded: HashSet<String>,
+    /// Visible tree rows, recomputed when a folder is toggled.
+    pub rows: Rc<Vec<TreeRow>>,
+    pub selected: Option<String>,
+    pub content: Option<LoadedFile>,
+    pub content_loading: bool,
+}
+
+pub(crate) struct LoadedFile {
+    pub path: String,
+    pub content: Rc<FileContent>,
+    pub list: ListState,
+}
+
+#[derive(Clone)]
+pub struct FileDiff {
+    /// The diff's bytes as git printed them, for building single-hunk
+    /// patches (never re-encoded, so non-UTF-8 text survives).
+    pub raw: Rc<Vec<u8>>,
+    pub lines: Rc<Vec<DiffLine>>,
+    pub list: DiffLists,
+}
+
+/// A loaded diff's list states for both layouts, and its side-by-side rows
+/// (computed once, so switching layouts is instant).
+#[derive(Clone)]
+pub struct DiffLists {
+    pub unified: ListState,
+    pub split_rows: Rc<Vec<diff::SplitRow>>,
+    pub split: ListState,
+    /// For each unified line / side-by-side row that is a hunk header: the
+    /// hunk's index in the file (for per-hunk actions).
+    pub unified_hunks: Rc<Vec<Option<usize>>>,
+    pub split_hunks: Rc<Vec<Option<usize>>>,
+}
+
+/// The layout work behind [`DiffLists`], which can run off the UI thread.
+pub(crate) struct DiffLayout {
+    split_rows: Vec<diff::SplitRow>,
+    unified_hunks: Vec<Option<usize>>,
+    split_hunks: Vec<Option<usize>>,
+    line_count: usize,
+}
+
+impl DiffLists {
+    pub fn new(lines: &[DiffLine]) -> Self {
+        Self::from_layout(DiffLists::layout(lines))
+    }
+
+    pub(crate) fn from_layout(layout: DiffLayout) -> Self {
+        Self {
+            unified: diff_list_state(layout.line_count),
+            split: diff_list_state(layout.split_rows.len()),
+            split_rows: Rc::new(layout.split_rows),
+            unified_hunks: Rc::new(layout.unified_hunks),
+            split_hunks: Rc::new(layout.split_hunks),
+        }
+    }
+
+    pub(crate) fn layout(lines: &[DiffLine]) -> DiffLayout {
+        let split_rows = diff::side_by_side(lines);
+        let mut hunk = 0;
+        let mut number = |is_hunk: bool| {
+            is_hunk.then(|| {
+                hunk += 1;
+                hunk - 1
+            })
+        };
+        let unified_hunks: Vec<Option<usize>> = lines
+            .iter()
+            .map(|l| number(l.kind == diff::DiffKind::Hunk))
+            .collect();
+        hunk = 0;
+        let mut number = |is_hunk: bool| {
+            is_hunk.then(|| {
+                hunk += 1;
+                hunk - 1
+            })
+        };
+        let split_hunks: Vec<Option<usize>> = split_rows
+            .iter()
+            .map(|r| number(matches!(r, diff::SplitRow::Full(l) if l.kind == diff::DiffKind::Hunk)))
+            .collect();
+        DiffLayout {
+            split_rows,
+            unified_hunks,
+            split_hunks,
+            line_count: lines.len(),
+        }
+    }
+}
+
+/// Which list a changed file was picked from (Git's index or working tree).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeSide {
+    Staged,
+    Unstaged,
+}
+
+/// Sidebar keys of the two top entries.
+pub(crate) const SIDEBAR_CHANGES: &str = "view:changes";
+pub(crate) const SIDEBAR_HISTORY: &str = "view:history";
+pub(crate) const SIDEBAR_SETTINGS: &str = "view:settings";
+
+/// An open commit context menu.
+pub(crate) struct ContextMenuState {
+    pub commit_id: String,
+    /// Where the menu was opened, in window coordinates.
+    pub position: Point<Pixels>,
+    pub entries: Vec<MenuEntry>,
+    /// Index of the top-level item whose sub-menu is showing.
+    pub open_submenu: Option<usize>,
+}
+
+/// Drag payload for the History list / details splitter.
+pub(crate) struct DetailSplitDrag;
+
+/// Nothing follows the pointer while resizing; the splitter itself moves.
+pub(crate) struct SplitDragGhost;
+
+impl Render for SplitDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// List state for a wrapped diff of `count` lines, starting at the top.
+pub(crate) fn diff_list_state(count: usize) -> ListState {
+    ListState::new(count, ListAlignment::Top, px(600.))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileDiffFingerprint {
+    path: String,
+    status: FileStatus,
+    staged: bool,
+    unstaged: bool,
+    orig_path: Option<String>,
+    file_mtime_nanos: Option<u128>,
+    file_ctime_nanos: Option<i128>,
+    file_len: u64,
+    file_content_hash: Option<u64>,
+    index_mtime_nanos: Option<u128>,
+    index_ctime_nanos: Option<i128>,
+}
+
+fn metadata_fingerprint(path: &Path) -> (Option<u128>, Option<i128>, u64) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos());
+            let ctime = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((meta.ctime() as i128) * 1_000_000_000 + meta.ctime_nsec() as i128)
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            };
+            (mtime, ctime, meta.len())
+        }
+        Err(_) => (None, None, 0),
+    }
+}
+
+const MAX_CONTENT_HASH_BYTES: u64 = 256 * 1024;
+
+fn content_hash(path: &Path, len: u64) -> Option<u64> {
+    if len > MAX_CONTENT_HASH_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Stat the selected file and the git index and hash small files. This does
+/// file I/O, so it must only run on a background thread.
+fn compute_file_diff_fingerprint(repo_path: &Path, file: &ChangedFile) -> FileDiffFingerprint {
+    let full_path = repo_path.join(&file.path);
+    let (file_mtime_nanos, file_ctime_nanos, file_len) = metadata_fingerprint(&full_path);
+    let file_content_hash = if full_path.is_file() {
+        content_hash(&full_path, file_len)
+    } else {
+        None
+    };
+    let (index_mtime_nanos, index_ctime_nanos) = git_index_path(repo_path)
+        .map(|path| {
+            let (mtime, ctime, _) = metadata_fingerprint(&path);
+            (mtime, ctime)
+        })
+        .unwrap_or((None, None));
+    FileDiffFingerprint {
+        path: file.path.clone(),
+        status: file.status,
+        staged: file.staged,
+        unstaged: file.unstaged,
+        orig_path: file.orig_path.clone(),
+        file_mtime_nanos,
+        file_ctime_nanos,
+        file_len,
+        file_content_hash,
+        index_mtime_nanos,
+        index_ctime_nanos,
+    }
+}
+
+fn git_index_path(repo_path: &Path) -> Option<PathBuf> {
+    let dot_git = repo_path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.join("index"));
+    }
+    if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let rest = text.trim().strip_prefix("gitdir:")?.trim();
+        let gitdir = PathBuf::from(rest);
+        let gitdir = if gitdir.is_absolute() {
+            gitdir
+        } else {
+            repo_path.join(gitdir)
+        };
+        return Some(gitdir.join("index"));
+    }
+    None
+}
+
+#[derive(Clone)]
+pub enum ConfirmKind {
+    DiscardFile {
+        tab: Entity<RepoView>,
+        path: String,
+        orig_path: Option<String>,
+        untracked: bool,
+    },
+    RestoreJjFile {
+        tab: Entity<RepoView>,
+        path: String,
+        orig_path: Option<String>,
+    },
+    DiscardHunk {
+        tab: Entity<RepoView>,
+        patch: Vec<u8>,
+    },
+    DeleteBranch {
+        tab: Entity<RepoView>,
+        name: String,
+    },
+    DeleteBookmark {
+        tab: Entity<RepoView>,
+        name: String,
+    },
+    AbandonCommit {
+        tab: Entity<RepoView>,
+        id: String,
+    },
+    DropStash {
+        tab: Entity<RepoView>,
+        index: usize,
+        id: Option<String>,
+    },
+    DeleteTag {
+        tab: Entity<RepoView>,
+        name: String,
+    },
+    RemoveRemote {
+        tab: Entity<RepoView>,
+        name: String,
+    },
+    ClearStashes {
+        tab: Entity<RepoView>,
+    },
+    Reset {
+        tab: Entity<RepoView>,
+        rev: String,
+        mode: ResetMode,
+    },
+    Rebase {
+        tab: Entity<RepoView>,
+        rev: String,
+    },
+    AbortOperation {
+        tab: Entity<RepoView>,
+    },
+    /// Close the repository's tab (Repository Settings).
+    CloseRepo {
+        tab: Entity<RepoView>,
+    },
+    Quit,
+}
+
+#[derive(Clone)]
+pub struct ConfirmDialog {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub kind: ConfirmKind,
+}
+
+#[derive(Clone)]
+pub enum PromptKind {
+    NewBranch { tab: Entity<RepoView> },
+    NewBookmark { tab: Entity<RepoView>, rev: String },
+    StashPush { tab: Entity<RepoView> },
+    BranchAt { tab: Entity<RepoView>, rev: String },
+    NewTag { tab: Entity<RepoView>, rev: String },
+    SavePatch { tab: Entity<RepoView>, rev: String },
+    AddRemote { tab: Entity<RepoView> },
+    Init { vcs: VcsKind },
+}
+
+#[derive(Clone)]
+pub struct PromptDialog {
+    pub title: String,
+    pub description: String,
+    pub confirm_label: String,
+    pub input: Entity<Editor>,
+    pub kind: PromptKind,
+}
+
+pub enum RepoEvent {
+    Toast { message: String, is_error: bool },
+    Confirm(ConfirmDialog),
+    Prompt(PromptDialog),
+}
+
+impl EventEmitter<RepoEvent> for RepoView {}
+
+pub struct RepoView {
+    pub(crate) repo: Repo,
+    pub(crate) snapshot: RepoSnapshot,
+    pub(crate) loaded: bool,
+    pub(crate) loading: bool,
+    /// The current load was asked for (initial load, Refresh): show it.
+    /// Automatic refreshes (file watcher, timer) stay quiet.
+    pub(crate) loading_visible: bool,
+    /// Completed repository loads (tests use it to see refreshes).
+    pub(crate) refresh_count: u64,
+    /// The file watcher, once running (see `start_watching`).
+    watcher: Option<crate::watcher::RepoWatcher>,
+    /// Changes saw while Katana itself was busy; refresh once it is done.
+    pending_changes: Vec<crate::watcher::Change>,
+    /// Repository-state changes until then are Katana's own doing.
+    /// The repository state (`watcher::state_fingerprint`) as of the last
+    /// load: metadata events that leave it unchanged are Katana's own.
+    state_seen: Option<u64>,
+    pub(crate) error: Option<String>,
+    pub(crate) section: Section,
+    pub(crate) selected_commit: Option<String>,
+    pub(crate) commit_detail: Option<CommitDetail>,
+    pub(crate) detail_loading: bool,
+    pub(crate) detail_request: u64,
+    pub(crate) selected_file: Option<String>,
+    /// Which of the selected file's changes are shown (Git: staged or not).
+    pub(crate) selected_side: ChangeSide,
+    pub(crate) file_diff: Option<FileDiff>,
+    pub(crate) file_diff_loading: bool,
+    /// A background fingerprint check of the selected file is in flight.
+    pub(crate) file_diff_checking: bool,
+    pub(crate) file_diff_request: u64,
+    file_diff_fingerprint: Option<FileDiffFingerprint>,
+    pub(crate) selected_stash: usize,
+    pub(crate) filter: Entity<Editor>,
+    /// The composer: a one-line summary and the description (body).
+    pub(crate) commit_summary: Entity<Editor>,
+    pub(crate) commit_message: Entity<Editor>,
+    pub(crate) amend: bool,
+    pub(crate) graph: Vec<GraphRow>,
+    pub(crate) visible_commits: Rc<Vec<Commit>>,
+    pub(crate) visible_graph: Rc<Vec<GraphRow>>,
+    pub(crate) commit_scroll: UniformListScrollHandle,
+    pub(crate) files_scroll: UniformListScrollHandle,
+    pub(crate) load_request: u64,
+    pub(crate) operation: Option<String>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) change_view: Option<ChangeView>,
+    pub(crate) commit_files: Option<CommitFilesState>,
+    files_request: u64,
+    content_request: u64,
+    /// Sidebar tree: its filter, open nodes (set on the first snapshot) and
+    /// the selected row's key.
+    pub(crate) sidebar_filter: Entity<Editor>,
+    pub(crate) sidebar_expanded: Option<HashSet<String>>,
+    /// The last built sidebar rows and the filter text they were built for;
+    /// cleared when the snapshot or the open nodes change.
+    sidebar_cache: std::cell::RefCell<Option<(String, Rc<Vec<SidebarRow>>)>>,
+    pub(crate) sidebar_selected: Option<String>,
+    /// The stash shown in the Stashes view.
+    pub(crate) stash_detail: Option<StashDetail>,
+    pub(crate) stash_change: Option<ChangeView>,
+    pub(crate) stash_loading: bool,
+    stash_request: u64,
+    /// The Repository Settings form, while it is (or was last) open.
+    pub(crate) settings_page: Option<crate::repo_settings::SettingsPage>,
+    /// Remote connection tests by remote name.
+    pub(crate) remote_tests: HashMap<String, crate::repo_settings::RemoteTest>,
+    /// A background (automatic) fetch is running.
+    pub(crate) background_fetch: bool,
+    pub(crate) last_auto_fetch: std::time::Instant,
+    pub(crate) auto_fetch_failed: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The diff saved in a stash, split into files like a commit's.
+pub(crate) struct StashDetail {
+    pub commit: String,
+    pub lines: Rc<Vec<DiffLine>>,
+    pub files: Rc<Vec<DiffFile>>,
+}
+
+impl RepoView {
+    pub fn new(repo: Repo, cx: &mut Context<Self>) -> Self {
+        let filter = cx.new(|cx| Editor::new("Filter commits…", false, cx));
+        let commit_summary = cx.new(|cx| Editor::new("Summary", false, cx));
+        let commit_message = cx.new(|cx| Editor::new("Description", true, cx));
+        let sidebar_filter = cx.new(|cx| Editor::new("Filter", false, cx));
+        let focus_handle = cx.focus_handle();
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&filter, |this, _, cx| {
+            this.recompute_filter(cx);
+            cx.notify();
+        }));
+        subscriptions.push(cx.observe(&commit_message, |_, _, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.observe(&commit_summary, |_, _, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.observe(&sidebar_filter, |_, _, cx| {
+            cx.notify();
+        }));
+
+        let snapshot = RepoSnapshot::default();
+
+        Self {
+            repo,
+            snapshot,
+            loaded: false,
+            loading: false,
+            loading_visible: false,
+            refresh_count: 0,
+            watcher: None,
+            pending_changes: Vec::new(),
+            state_seen: None,
+            error: None,
+            section: Section::History,
+            selected_commit: None,
+            commit_detail: None,
+            detail_loading: false,
+            detail_request: 0,
+            selected_file: None,
+            selected_side: ChangeSide::Unstaged,
+            file_diff: None,
+            file_diff_loading: false,
+            file_diff_checking: false,
+            file_diff_request: 0,
+            file_diff_fingerprint: None,
+            selected_stash: 0,
+            filter,
+            commit_summary,
+            commit_message,
+            amend: false,
+            graph: Vec::new(),
+            visible_commits: Rc::new(Vec::new()),
+            visible_graph: Rc::new(Vec::new()),
+            commit_scroll: UniformListScrollHandle::new(),
+            files_scroll: UniformListScrollHandle::new(),
+            load_request: 0,
+            operation: None,
+            focus_handle,
+            context_menu: None,
+            change_view: None,
+            commit_files: None,
+            files_request: 0,
+            content_request: 0,
+            sidebar_filter,
+            sidebar_expanded: None,
+            sidebar_cache: std::cell::RefCell::new(None),
+            sidebar_selected: Some(SIDEBAR_HISTORY.to_string()),
+            stash_detail: None,
+            stash_change: None,
+            stash_loading: false,
+            stash_request: 0,
+            settings_page: None,
+            remote_tests: HashMap::new(),
+            background_fetch: false,
+            last_auto_fetch: std::time::Instant::now(),
+            auto_fetch_failed: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn repo_name(&self) -> String {
+        self.repo
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| self.repo.path.display().to_string())
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.loading || self.operation.is_some()
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    pub fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.section = section;
+        // Keep the sidebar highlight on the entry for what is shown.
+        self.sidebar_selected = match (section, self.repo.kind) {
+            (Section::History, _) => Some(SIDEBAR_HISTORY.to_string()),
+            (Section::Changes, _) => Some(SIDEBAR_CHANGES.to_string()),
+            (Section::Stashes, VcsKind::Jj) => Some("ops".to_string()),
+            (Section::Stashes, VcsKind::Git) => Some(format!("stash:{}", self.selected_stash)),
+            (Section::Remotes, _) => None,
+            (Section::Settings, _) => Some(SIDEBAR_SETTINGS.to_string()),
+        };
+        if section == Section::Settings {
+            self.open_settings_page(cx);
+        }
+        if section == Section::Stashes && self.repo.kind == VcsKind::Git {
+            self.load_stash_detail(cx);
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // Loading / refreshing
+    // ------------------------------------------------------------------
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_with_reload(true, cx);
+    }
+
+    /// Auto-refresh tick: skip reloading unchanged commit/file diffs.
+    pub fn refresh_auto(&mut self, cx: &mut Context<Self>) {
+        self.refresh_with_reload(false, cx);
+    }
+
+    /// Whether the file watcher is running for this tab.
+    pub(crate) fn watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    /// Start watching the repository for changes (see `watcher.rs`). The
+    /// tree walk to register watches runs in the background; if watching
+    /// cannot start (e.g. the inotify watch limit), the tab keeps polling.
+    pub fn start_watching(&mut self, cx: &mut Context<Self>) {
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_spawn(async move { crate::watcher::watch(repo) })
+                .await;
+            let mut changes = match started {
+                Ok((watcher, changes)) => {
+                    let attached = this.update(cx, |this, _| this.watcher = Some(watcher));
+                    if attached.is_err() {
+                        return;
+                    }
+                    changes
+                }
+                Err(err) => {
+                    eprintln!("katana: not watching for file changes ({err}); polling instead");
+                    return;
+                }
+            };
+            // Batch events: a save or checkout touches many files at once.
+            while let Some(first) = changes.next().await {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let mut batch = vec![first];
+                while let Ok(change) = changes.try_recv() {
+                    batch.push(change);
+                }
+                if this
+                    .update(cx, |this, cx| this.on_files_changed(batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A batch of watcher changes: refresh unless they are Katana's own
+    /// doing (the repository state is as last loaded) or only touch files
+    /// git ignores.
+    fn on_files_changed(&mut self, batch: Vec<crate::watcher::Change>, cx: &mut Context<Self>) {
+        use crate::watcher::Change;
+        if self.loading || self.operation.is_some() {
+            // Do not race the running command; look again afterwards.
+            self.pending_changes.extend(batch);
+            return;
+        }
+        let metadata = batch.contains(&Change::Metadata);
+        let mut paths: Vec<String> = batch
+            .into_iter()
+            .filter_map(|c| match c {
+                Change::Worktree(path) => Some(path),
+                Change::Metadata => None,
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if !metadata && paths.is_empty() {
+            return;
+        }
+        if paths.len() > 256 {
+            self.refresh_auto(cx);
+            return;
+        }
+        let repo = self.repo.clone();
+        let seen = self.state_seen;
+        cx.spawn(async move |this, cx| {
+            let check = paths.clone();
+            let (state, ignored) = cx
+                .background_spawn(async move {
+                    let state = metadata.then(|| crate::watcher::state_fingerprint(&repo));
+                    (state, vcs::ignored_paths(&repo, &check))
+                })
+                .await;
+            let state_changed = state.is_some() && state != seen;
+            // Edits that only touch ignored files (build output) change
+            // nothing Katana shows.
+            let worktree_changed = !paths.is_empty()
+                && !ignored.is_some_and(|set| paths.iter().all(|p| set.contains(p)));
+            if state_changed || worktree_changed {
+                this.update(cx, |this, cx| this.refresh_auto(cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Katana's own command or refresh just finished: catch up on changes
+    /// seen meanwhile (checked against the state it left behind).
+    pub(crate) fn after_own_activity(&mut self, cx: &mut Context<Self>) {
+        if !self.pending_changes.is_empty() && self.operation.is_none() && !self.loading {
+            let batch = std::mem::take(&mut self.pending_changes);
+            self.on_files_changed(batch, cx);
+        }
+    }
+
+    fn refresh_with_reload(&mut self, force_reload: bool, cx: &mut Context<Self>) {
+        // Do not race an in-flight operation; its fresh snapshot will be
+        // applied when it completes.
+        if self.operation.is_some() {
+            return;
+        }
+        self.load_request += 1;
+        let request_id = self.load_request;
+        self.loading = true;
+        // Only refreshes the user asked for show "Loading".
+        self.loading_visible = force_reload;
+        let repo = self.repo.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (result, state) = cx
+                .background_spawn(async move {
+                    // After loading, so the load's own writes (index
+                    // refresh, jj snapshot) are part of what was seen.
+                    let result = vcs::load(&repo);
+                    (result, crate::watcher::state_fingerprint(&repo))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.load_request != request_id {
+                    return;
+                }
+                this.loading = false;
+                this.loading_visible = false;
+                this.refresh_count += 1;
+                this.state_seen = Some(state);
+                this.after_own_activity(cx);
+                match result {
+                    Ok(snapshot) => {
+                        this.error = None;
+                        this.apply_snapshot_inner(snapshot, force_reload, cx);
+                    }
+                    Err(err) => {
+                        this.error = Some(err);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_snapshot(&mut self, snapshot: RepoSnapshot, cx: &mut Context<Self>) {
+        self.apply_snapshot_inner(snapshot, true, cx);
+    }
+
+    fn apply_snapshot_inner(
+        &mut self,
+        snapshot: RepoSnapshot,
+        force_reload: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_head = (
+            self.snapshot.head_id.clone(),
+            self.snapshot.head_label.clone(),
+            self.snapshot.head_change_id.clone(),
+        );
+        let previous_files = self.snapshot.files.clone();
+        let previous_selected_commit = self.selected_commit.clone();
+        let previous_selected_file = self.selected_file.clone();
+        let previous_selected_change_id = self
+            .selected_commit
+            .as_ref()
+            .and_then(|id| self.snapshot.commits.iter().find(|c| &c.id == id))
+            .and_then(|commit| commit.change_id.clone());
+
+        self.snapshot = snapshot;
+        self.sidebar_cache.replace(None);
+        self.loaded = true;
+        self.graph = diff::compute_graph(&self.snapshot.commits);
+        self.recompute_filter(cx);
+
+        let resolved_selection = resolve_selection_after_snapshot(
+            self.repo.kind,
+            &self.snapshot.commits,
+            self.selected_commit.as_deref(),
+            previous_selected_change_id.as_deref(),
+        );
+        let valid_commit =
+            resolved_selection.is_some() && self.selected_commit == resolved_selection;
+        self.selected_commit = resolved_selection;
+        if !valid_commit {
+            self.commit_detail = None;
+        }
+
+        let valid_file = self
+            .selected_file
+            .as_ref()
+            .is_some_and(|path| self.snapshot.files.iter().any(|f| &f.path == path));
+        if !valid_file {
+            self.selected_file = self.snapshot.files.first().map(|f| f.path.clone());
+            self.file_diff = None;
+            self.file_diff_fingerprint = None;
+        }
+
+        if self.selected_stash >= self.snapshot.stashes.len() {
+            self.selected_stash = 0;
+        }
+        if self.section == Section::Stashes && self.repo.kind == VcsKind::Git {
+            // The stash list may have changed (pop, drop, new stash).
+            self.load_stash_detail(cx);
+        }
+
+        let selected_commit_changed = previous_selected_commit != self.selected_commit;
+        let selected_file_changed = previous_selected_file != self.selected_file;
+        let files_changed = previous_files != self.snapshot.files;
+        let head_changed = previous_head.0 != self.snapshot.head_id
+            || previous_head.1 != self.snapshot.head_label
+            || previous_head.2 != self.snapshot.head_change_id;
+
+        // Auto-refresh ticks can skip unchanged diffs; manual refresh and
+        // post-operation snapshots always reload. The selected file's metadata
+        // and the git index mtime detect edits that leave status flags intact.
+        let detail_stale = force_reload
+            || selected_commit_changed
+            || match (&self.selected_commit, &self.commit_detail) {
+                (Some(id), Some(detail)) => &detail.commit_id != id,
+                (Some(_), None) => !self.detail_loading,
+                (None, Some(_)) => true,
+                (None, None) => false,
+            };
+        if detail_stale {
+            self.load_commit_detail(cx);
+        }
+        let diff_stale = force_reload
+            || selected_file_changed
+            || files_changed
+            || head_changed
+            || match (&self.selected_file, &self.file_diff) {
+                (Some(_), Some(_)) => false,
+                (Some(_), None) => !self.file_diff_loading,
+                (None, Some(_)) => true,
+                (None, None) => false,
+            };
+        if diff_stale {
+            self.load_selected_file_diff(cx);
+        } else if self.file_diff.is_some() && !self.file_diff_loading {
+            // Edits that keep the status flags intact are caught by the file
+            // and index fingerprint, which is checked off the UI thread.
+            self.reload_selected_file_diff_if_changed(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn recompute_filter(&mut self, cx: &App) {
+        let needle = self.filter.read(cx).text().trim().to_lowercase();
+        let indices: Vec<usize> = self
+            .snapshot
+            .commits
+            .iter()
+            .enumerate()
+            .filter(|(_, commit)| commit.matches(&needle))
+            .map(|(ix, _)| ix)
+            .collect();
+        self.visible_commits = Rc::new(
+            indices
+                .iter()
+                .filter_map(|&ix| self.snapshot.commits.get(ix).cloned())
+                .collect(),
+        );
+        self.visible_graph = Rc::new(
+            indices
+                .iter()
+                .filter_map(|&ix| self.graph.get(ix).cloned())
+                .collect(),
+        );
+    }
+
+    fn load_commit_detail(&mut self, cx: &mut Context<Self>) {
+        self.ensure_commit_files(cx);
+        self.detail_request += 1;
+        let request_id = self.detail_request;
+        let Some(commit_id) = self.selected_commit.clone() else {
+            self.commit_detail = None;
+            self.detail_loading = false;
+            return;
+        };
+        let Some(commit) = self
+            .snapshot
+            .commits
+            .iter()
+            .find(|c| c.id == commit_id)
+            .cloned()
+        else {
+            self.commit_detail = None;
+            self.detail_loading = false;
+            return;
+        };
+        self.detail_loading = true;
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let diff = vcs::load_commit_diff(&repo, &commit)?;
+                    // The message is extra detail; a failure must not hide the diff.
+                    let message = vcs::load_commit_message(&repo, &commit)
+                        .unwrap_or_else(|_| commit.summary.clone());
+                    // The body (after the summary line), parsed as Markdown.
+                    let body = message
+                        .split_once('\n')
+                        .map(|(_, body)| body.trim())
+                        .unwrap_or("");
+                    let markdown = crate::markdown::parse(body);
+                    // Parsing a large diff takes a while: not on the UI thread.
+                    let lines = diff::parse_diff(&diff);
+                    let files = diff::split_files(&lines);
+                    Ok::<_, String>((message, markdown, lines, files))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.detail_request != request_id {
+                    return;
+                }
+                this.detail_loading = false;
+                match result {
+                    Ok((message, markdown, lines, files)) => {
+                        this.commit_detail = Some(CommitDetail {
+                            commit_id,
+                            message: message.trim_end().to_string(),
+                            body_markdown: Rc::new(markdown),
+                            files: Rc::new(files),
+                            lines: Rc::new(lines),
+                        });
+                    }
+                    Err(err) => {
+                        this.error = Some(err);
+                        this.commit_detail = None;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_selected_file_diff(&mut self, cx: &mut Context<Self>) {
+        self.start_file_diff_load(None, cx);
+    }
+
+    fn reload_selected_file_diff_if_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(known) = self.file_diff_fingerprint.clone() else {
+            self.load_selected_file_diff(cx);
+            return;
+        };
+        self.start_file_diff_load(Some(known), cx);
+    }
+
+    /// Load the selected file's diff in the background. With `unless_matches`
+    /// the fingerprint is computed first and the load is skipped (leaving the
+    /// current diff in place) when it is unchanged.
+    fn start_file_diff_load(
+        &mut self,
+        unless_matches: Option<FileDiffFingerprint>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_diff_request += 1;
+        let request_id = self.file_diff_request;
+        let Some(path) = self.selected_file.clone() else {
+            self.file_diff = None;
+            self.file_diff_loading = false;
+            self.file_diff_checking = false;
+            self.file_diff_fingerprint = None;
+            return;
+        };
+        let Some(mut file) = self.snapshot.files.iter().find(|f| f.path == path).cloned() else {
+            self.file_diff = None;
+            self.file_diff_loading = false;
+            self.file_diff_checking = false;
+            self.file_diff_fingerprint = None;
+            return;
+        };
+        if self.repo.kind == VcsKind::Git {
+            // Show only the chosen side's changes (follow the file to the
+            // other side when, say, it was just staged).
+            match self.selected_side {
+                ChangeSide::Staged if !file.staged => self.selected_side = ChangeSide::Unstaged,
+                ChangeSide::Unstaged if !file.unstaged && file.staged => {
+                    self.selected_side = ChangeSide::Staged
+                }
+                _ => {}
+            }
+            match self.selected_side {
+                ChangeSide::Staged => file.unstaged = false,
+                ChangeSide::Unstaged => file.staged = false,
+            }
+        }
+        let check_only = unless_matches.is_some();
+        if check_only {
+            self.file_diff_checking = true;
+        } else {
+            self.file_diff_loading = true;
+            self.file_diff_checking = false;
+        }
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    // Fingerprint before diffing so an edit racing the diff
+                    // is seen as a change on the next refresh.
+                    let fingerprint = compute_file_diff_fingerprint(&repo.path, &file);
+                    if unless_matches.as_ref() == Some(&fingerprint) {
+                        return None;
+                    }
+                    let diff = vcs::load_working_file_diff(&repo, &file).map(|raw| {
+                        let lines = diff::parse_diff(&String::from_utf8_lossy(&raw));
+                        let layout = DiffLists::layout(&lines);
+                        (raw, lines, layout)
+                    });
+                    Some((fingerprint, diff))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.file_diff_request != request_id {
+                    return;
+                }
+                this.file_diff_loading = false;
+                this.file_diff_checking = false;
+                let Some((fingerprint, result)) = result else {
+                    cx.notify();
+                    return;
+                };
+                this.file_diff_fingerprint = Some(fingerprint);
+                match result {
+                    Ok((raw, lines, layout)) => {
+                        this.file_diff = Some(FileDiff {
+                            list: DiffLists::from_layout(layout),
+                            lines: Rc::new(lines),
+                            raw: Rc::new(raw),
+                        });
+                    }
+                    Err(err) => {
+                        this.error = Some(err);
+                        this.file_diff = None;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Dock the commit details panel to the right of or below the history,
+    /// persisting the choice for all tabs.
+    pub fn set_detail_position(&mut self, position: DetailPosition, cx: &mut Context<Self>) {
+        cx.global_mut::<Settings>().set_detail_position(position);
+        cx.notify();
+    }
+
+    fn sidebar_input(&self) -> SidebarInput<'_> {
+        SidebarInput {
+            kind: self.repo.kind,
+            branches: &self.snapshot.branches,
+            remotes: &self.snapshot.remotes,
+            tags: &self.snapshot.tags,
+            stashes: &self.snapshot.stashes,
+        }
+    }
+
+    /// The sidebar rows for the current snapshot and filter. The first call
+    /// after loading fixes the initially open nodes.
+    pub(crate) fn sidebar_rows(&mut self, cx: &App) -> Rc<Vec<SidebarRow>> {
+        if self.sidebar_expanded.is_none() && self.loaded {
+            self.sidebar_expanded = Some(sidebar_tree::default_expanded(&self.sidebar_input()));
+            self.sidebar_cache.replace(None);
+        }
+        self.current_sidebar_rows(cx)
+    }
+
+    /// The sidebar rows without changing any state (built once per change,
+    /// not per frame).
+    pub(crate) fn current_sidebar_rows(&self, cx: &App) -> Rc<Vec<SidebarRow>> {
+        let filter = self.sidebar_filter.read(cx).text();
+        if let Some((cached_filter, rows)) = &*self.sidebar_cache.borrow()
+            && cached_filter == filter
+        {
+            return rows.clone();
+        }
+        let input = self.sidebar_input();
+        let defaults;
+        let expanded = match &self.sidebar_expanded {
+            Some(expanded) => expanded,
+            None => {
+                defaults = sidebar_tree::default_expanded(&input);
+                &defaults
+            }
+        };
+        let rows = Rc::new(sidebar_tree::build_rows(&input, expanded, filter));
+        self.sidebar_cache
+            .replace(Some((filter.to_string(), rows.clone())));
+        rows
+    }
+
+    pub fn toggle_sidebar_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.sidebar_cache.replace(None);
+        let expanded = self.sidebar_expanded.get_or_insert_with(HashSet::new);
+        if !expanded.remove(key) {
+            expanded.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Click on a sidebar row: open folders, jump to a ref's commit, show a
+    /// stash; double-clicking a local branch checks it out.
+    pub fn activate_sidebar_row(
+        &mut self,
+        row: &SidebarRow,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match &row.item {
+            SidebarItem::Header(_) | SidebarItem::Folder | SidebarItem::Remote(_) => {
+                self.toggle_sidebar_node(&row.key, cx);
+                return;
+            }
+            SidebarItem::LocalBranch {
+                name,
+                current,
+                target,
+            } => {
+                if click_count >= 2 && !current {
+                    self.checkout_branch(name.clone(), cx);
+                }
+                self.show_commit_in_history(|c| c.id.starts_with(target.as_str()), name, cx);
+            }
+            SidebarItem::RemoteBranch { name, target } => {
+                self.show_commit_in_history(|c| c.id.starts_with(target.as_str()), name, cx);
+            }
+            SidebarItem::Tag(name) => {
+                self.show_commit_in_history(
+                    |c| {
+                        c.refs
+                            .iter()
+                            .any(|r| r.kind == crate::vcs::RefKind::Tag && &r.name == name)
+                    },
+                    name,
+                    cx,
+                );
+            }
+            SidebarItem::Stash { index } => self.select_stash(*index, cx),
+            SidebarItem::Operations => self.set_section(Section::Stashes, cx),
+        }
+        self.sidebar_selected = Some(row.key.clone());
+        cx.notify();
+    }
+
+    /// Switch to All Commits and select (and scroll to) the first commit
+    /// matching `is_target`.
+    fn show_commit_in_history(
+        &mut self,
+        is_target: impl Fn(&crate::vcs::Commit) -> bool,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self
+            .snapshot
+            .commits
+            .iter()
+            .find(|c| is_target(c))
+            .map(|c| c.id.clone())
+        else {
+            self.emit_toast(
+                format!("'{name}' points to a commit outside the loaded history"),
+                true,
+                cx,
+            );
+            return;
+        };
+        self.section = Section::History;
+        if !self.visible_commits.iter().any(|c| c.id == id) {
+            // Hidden by the commit filter: clear it so the commit shows.
+            self.filter
+                .update(cx, |ed, cx| ed.set_text(String::new(), cx));
+            self.recompute_filter(cx);
+        }
+        self.select_commit(id.clone(), cx);
+        if let Some(ix) = self.visible_commits.iter().position(|c| c.id == id) {
+            self.commit_scroll
+                .scroll_to_item(ix, ScrollStrategy::Center);
+        }
+    }
+
+    /// Show a stash's changes in the Stashes view.
+    pub fn select_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_stash = index;
+        self.section = Section::Stashes;
+        self.sidebar_selected = Some(format!("stash:{index}"));
+        self.load_stash_detail(cx);
+        cx.notify();
+    }
+
+    fn load_stash_detail(&mut self, cx: &mut Context<Self>) {
+        let Some(stash) = self.snapshot.stashes.get(self.selected_stash).cloned() else {
+            self.stash_detail = None;
+            return;
+        };
+        if self
+            .stash_detail
+            .as_ref()
+            .is_some_and(|d| d.commit == stash.commit)
+        {
+            return;
+        }
+        self.stash_request += 1;
+        let request = self.stash_request;
+        self.stash_loading = true;
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let commit = stash.commit.clone();
+            let result = cx
+                .background_spawn(async move {
+                    vcs::load_stash_diff(&repo, &stash).map(|raw| {
+                        let lines = diff::parse_diff(&raw);
+                        let files = diff::split_files(&lines);
+                        (lines, files)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.stash_request != request {
+                    return;
+                }
+                this.stash_loading = false;
+                match result {
+                    Ok((lines, files)) => {
+                        this.stash_detail = Some(StashDetail {
+                            commit,
+                            lines: Rc::new(lines),
+                            files: Rc::new(files),
+                        });
+                        this.stash_change = None;
+                    }
+                    Err(err) => {
+                        this.stash_detail = None;
+                        this.error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show the `index`th file of the selected stash.
+    pub fn select_stash_change(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(detail) = &self.stash_detail else {
+            return;
+        };
+        let Some(file) = detail.files.get(index) else {
+            return;
+        };
+        let lines: Vec<DiffLine> = detail.lines[file.range.clone()].to_vec();
+        self.stash_change = Some(ChangeView {
+            commit_id: detail.commit.clone(),
+            index,
+            list: DiffLists::new(&lines),
+            lines: Rc::new(lines),
+        });
+        cx.notify();
+    }
+
+    pub fn set_detail_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+        cx.global_mut::<Settings>().set_detail_tab(tab);
+        self.ensure_commit_files(cx);
+        cx.notify();
+    }
+
+    /// Show the `index`th file of the selected commit's diff (Changes tab).
+    pub fn select_change(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(detail) = &self.commit_detail else {
+            return;
+        };
+        let Some(file) = detail.files.get(index) else {
+            return;
+        };
+        let lines: Vec<DiffLine> = detail.lines[file.range.clone()].to_vec();
+        self.change_view = Some(ChangeView {
+            commit_id: detail.commit_id.clone(),
+            index,
+            list: DiffLists::new(&lines),
+            lines: Rc::new(lines),
+        });
+        cx.notify();
+    }
+
+    /// The Changes tab's view, defaulting to the commit's first file.
+    pub(crate) fn current_change_view(&mut self, cx: &mut Context<Self>) -> Option<&ChangeView> {
+        let detail = self.commit_detail.as_ref()?;
+        let stale = self
+            .change_view
+            .as_ref()
+            .is_none_or(|v| v.commit_id != detail.commit_id);
+        if stale {
+            if detail.files.is_empty() {
+                self.change_view = None;
+            } else {
+                self.select_change(0, cx);
+            }
+        }
+        self.change_view.as_ref()
+    }
+
+    /// Load the selected commit's file tree when the Files tab needs it.
+    fn ensure_commit_files(&mut self, cx: &mut Context<Self>) {
+        if cx.global::<Settings>().detail_tab != DetailTab::Files {
+            return;
+        }
+        let Some(commit_id) = self.selected_commit.clone() else {
+            self.commit_files = None;
+            return;
+        };
+        if self
+            .commit_files
+            .as_ref()
+            .is_some_and(|f| f.commit_id == commit_id)
+        {
+            return;
+        }
+        // Keep the open folders and selected file when moving between
+        // commits, so browsing history stays on the same place.
+        let (expanded, selected) = match self.commit_files.take() {
+            Some(prev) => (prev.expanded, prev.selected),
+            None => (HashSet::new(), None),
+        };
+        self.commit_files = Some(CommitFilesState {
+            commit_id: commit_id.clone(),
+            tree: None,
+            error: None,
+            expanded,
+            rows: Rc::new(Vec::new()),
+            selected: None,
+            content: None,
+            content_loading: false,
+        });
+        self.files_request += 1;
+        let request = self.files_request;
+        let repo = self.repo.clone();
+        let rev = commit_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    vcs::load_commit_files(&repo, &rev)
+                        .map(|paths| FileTree::build(paths.iter().map(String::as_str)))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.files_request != request {
+                    return;
+                }
+                let Some(state) = this.commit_files.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(tree) => {
+                        let tree = Rc::new(tree);
+                        state.rows = Rc::new(tree.visible_rows(&state.expanded));
+                        state.tree = Some(tree);
+                    }
+                    Err(err) => state.error = Some(err),
+                }
+                let reopen = selected.filter(|path| {
+                    state
+                        .rows
+                        .iter()
+                        .any(|row| !row.is_dir && &row.path == path)
+                });
+                if let Some(path) = reopen {
+                    this.select_tree_file(path, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_tree_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(state) = self.commit_files.as_mut() else {
+            return;
+        };
+        if !state.expanded.remove(&path) {
+            state.expanded.insert(path);
+        }
+        if let Some(tree) = &state.tree {
+            state.rows = Rc::new(tree.visible_rows(&state.expanded));
+        }
+        cx.notify();
+    }
+
+    /// Show a file's contents as of the selected commit (Files tab).
+    pub fn select_tree_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(state) = self.commit_files.as_mut() else {
+            return;
+        };
+        state.selected = Some(path.clone());
+        state.content_loading = true;
+        self.content_request += 1;
+        let request = self.content_request;
+        let repo = self.repo.clone();
+        let rev = state.commit_id.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let file_path = path.clone();
+            let result = cx
+                .background_spawn(async move { vcs::load_file_at(&repo, &rev, &file_path) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.content_request != request {
+                    return;
+                }
+                let Some(state) = this.commit_files.as_mut() else {
+                    return;
+                };
+                state.content_loading = false;
+                match result {
+                    Ok(content) => {
+                        let count = match &content {
+                            FileContent::Text(lines) => lines.len(),
+                            _ => 0,
+                        };
+                        state.content = Some(LoadedFile {
+                            path,
+                            content: Rc::new(content),
+                            list: diff_list_state(count),
+                        });
+                    }
+                    Err(err) => {
+                        state.content = None;
+                        this.error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Select a commit and open its context menu at `position`.
+    pub fn open_commit_menu(
+        &mut self,
+        id: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(commit) = self.snapshot.commits.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.select_commit(id.clone(), cx);
+        let current_branch = self
+            .snapshot
+            .branches
+            .iter()
+            .find(|b| b.is_current && !b.is_remote)
+            .map(|b| b.name.clone());
+        let head_id = match self.repo.kind {
+            VcsKind::Git => self.snapshot.head_id.clone(),
+            VcsKind::Jj => self
+                .snapshot
+                .commits
+                .iter()
+                .find(|c| c.is_working_copy)
+                .map(|c| c.id.clone()),
+        };
+        let entries = crate::context_menu::commit_menu(
+            &commit,
+            &MenuContext {
+                kind: self.repo.kind,
+                current_branch: current_branch.as_deref(),
+                head_id: head_id.as_deref(),
+            },
+        );
+        self.context_menu = Some(ContextMenuState {
+            commit_id: id,
+            position,
+            entries,
+            open_submenu: None,
+        });
+        cx.notify();
+    }
+
+    /// Open the right-click menu of a sidebar row (if it has one).
+    pub fn open_sidebar_menu(
+        &mut self,
+        row: &SidebarRow,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_branch = self
+            .snapshot
+            .branches
+            .iter()
+            .find(|b| b.is_current && !b.is_remote)
+            .map(|b| b.name.clone());
+        let remote_url = match &row.item {
+            SidebarItem::Remote(name) => self
+                .snapshot
+                .remotes
+                .iter()
+                .find(|r| &r.name == name)
+                .map(|r| r.fetch_url.clone()),
+            _ => None,
+        };
+        let entries = crate::context_menu::sidebar_menu(
+            &row.item,
+            &crate::context_menu::SidebarMenuContext {
+                kind: self.repo.kind,
+                current_branch: current_branch.as_deref(),
+                remote_url: remote_url.as_deref(),
+                has_stashes: !self.snapshot.stashes.is_empty(),
+            },
+        );
+        if entries.is_empty() {
+            return;
+        }
+        self.sidebar_selected = Some(row.key.clone());
+        self.context_menu = Some(ContextMenuState {
+            commit_id: row.key.clone(),
+            position,
+            entries,
+            open_submenu: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn set_open_submenu(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.context_menu
+            && menu.open_submenu != index
+        {
+            menu.open_submenu = index;
+            cx.notify();
+        }
+    }
+
+    /// Close the menu and run the chosen action.
+    pub fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        match action {
+            MenuAction::CheckoutBranch(name) => self.checkout_branch(name, cx),
+            MenuAction::MergeRev(rev) => self.merge_commit(rev, cx),
+            MenuAction::RequestDeleteBranch(name) => self.request_delete_branch(name, cx),
+            MenuAction::RequestDeleteTag(name) => self.request_delete_tag(name, cx),
+            MenuAction::Copy { what, text } => self.copy_text(what, text, cx),
+            MenuAction::NewBranchAt(rev) => self.prompt_branch_at(rev, cx),
+            MenuAction::NewTagAt(rev) => self.prompt_new_tag(rev, cx),
+            MenuAction::RequestRebase { rev, label } => self.request_rebase(rev, label, cx),
+            MenuAction::RequestReset { rev, mode, label } => {
+                self.request_reset(rev, mode, label, cx)
+            }
+            MenuAction::CheckoutCommit(rev) => self.checkout_detached(rev, cx),
+            MenuAction::CherryPick(rev) => self.cherry_pick(rev, cx),
+            MenuAction::Revert(rev) => self.revert_commit(rev, cx),
+            MenuAction::SavePatch(rev) => self.prompt_save_patch(rev, cx),
+            MenuAction::JjEdit(rev) => self.jj_edit(rev, cx),
+            MenuAction::JjNewChild(rev) => self.new_child_commit(rev, cx),
+            MenuAction::JjDuplicate(rev) => self.duplicate_commit(rev, cx),
+            MenuAction::JjAbandon { id, label } => self.request_abandon(id, label, cx),
+            MenuAction::NewBranch => match self.repo.kind {
+                VcsKind::Git => self.prompt_new_branch(cx),
+                VcsKind::Jj => self.prompt_new_bookmark(cx),
+            },
+            MenuAction::FetchRemote(name) => self.fetch_remote(name, cx),
+            MenuAction::PruneRemote(name) => self.prune_remote(name, cx),
+            MenuAction::RequestRemoveRemote(name) => self.request_remove_remote(name, cx),
+            MenuAction::AddRemote => self.prompt_add_remote(cx),
+            MenuAction::ShowRemotes => self.set_section(Section::Remotes, cx),
+            MenuAction::StashPush => self.prompt_stash_push(cx),
+            MenuAction::StashApply(index) => self.stash_apply(index, cx),
+            MenuAction::StashPop(index) => self.stash_pop(index, cx),
+            MenuAction::RequestDropStash(index) => self.request_drop_stash(index, cx),
+            MenuAction::RequestClearStashes => self.request_clear_stashes(cx),
+            MenuAction::ShowOperations => self.set_section(Section::Stashes, cx),
+            MenuAction::JjUndo => self.jj_undo(cx),
+        }
+        cx.notify();
+    }
+
+    pub fn select_commit(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selected_commit.as_deref() == Some(id.as_str()) && self.commit_detail.is_some() {
+            return;
+        }
+        self.selected_commit = Some(id);
+        self.commit_detail = None;
+        self.load_commit_detail(cx);
+        cx.notify();
+    }
+
+    /// Select a changed file, showing its unstaged changes when it has
+    /// any (else the staged ones).
+    pub fn select_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let side = match self.snapshot.files.iter().find(|f| f.path == path) {
+            Some(f) if !f.unstaged && f.staged => ChangeSide::Staged,
+            _ => ChangeSide::Unstaged,
+        };
+        self.select_file_side(path, side, cx);
+    }
+
+    /// Select a changed file in the Staged or Unstaged list.
+    pub fn select_file_side(&mut self, path: String, side: ChangeSide, cx: &mut Context<Self>) {
+        if self.selected_file.as_deref() == Some(path.as_str())
+            && self.selected_side == side
+            && self.file_diff.is_some()
+        {
+            return;
+        }
+        self.selected_file = Some(path);
+        self.selected_side = side;
+        self.file_diff = None;
+        self.file_diff_fingerprint = None;
+        self.load_selected_file_diff(cx);
+        cx.notify();
+    }
+
+    /// The selected file's `hunk`th hunk as a standalone patch, if hunks of
+    /// this file can be staged (Git, tracked, not conflicted).
+    pub(crate) fn hunk_patch(&self, hunk: usize) -> Option<Vec<u8>> {
+        if self.repo.kind != VcsKind::Git {
+            return None;
+        }
+        let path = self.selected_file.as_ref()?;
+        let file = self.snapshot.files.iter().find(|f| &f.path == path)?;
+        if matches!(file.status, FileStatus::Untracked | FileStatus::Conflicted) {
+            return None;
+        }
+        diff::hunk_patch(&self.file_diff.as_ref()?.raw, hunk)
+    }
+
+    pub fn stage_hunk(&mut self, hunk: usize, cx: &mut Context<Self>) {
+        self.apply_hunk("Stage hunk", hunk, true, false, cx);
+    }
+
+    pub fn unstage_hunk(&mut self, hunk: usize, cx: &mut Context<Self>) {
+        self.apply_hunk("Unstage hunk", hunk, true, true, cx);
+    }
+
+    fn apply_hunk(
+        &mut self,
+        label: &str,
+        hunk: usize,
+        cached: bool,
+        reverse: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(patch) = self.hunk_patch(hunk) else {
+            self.emit_toast(
+                "This change cannot be split into hunks".to_string(),
+                true,
+                cx,
+            );
+            return;
+        };
+        let op = Op::Git(GitOp::ApplyPatch {
+            patch,
+            cached,
+            reverse,
+        });
+        self.run_op(label, op, false, cx);
+    }
+
+    /// Ask before throwing a hunk's working-tree changes away.
+    pub fn request_discard_hunk(&mut self, hunk: usize, cx: &mut Context<Self>) {
+        let Some(patch) = self.hunk_patch(hunk) else {
+            return;
+        };
+        let tab = cx.entity();
+        let path = self.selected_file.clone().unwrap_or_default();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Discard hunk".to_string(),
+            message: format!("Discard this hunk's changes to `{path}`? They cannot be recovered."),
+            confirm_label: "Discard hunk".to_string(),
+            kind: ConfirmKind::DiscardHunk { tab, patch },
+        }));
+    }
+
+    pub fn execute_discard_hunk(&mut self, patch: Vec<u8>, cx: &mut Context<Self>) {
+        let op = Op::Git(GitOp::ApplyPatch {
+            patch,
+            cached: false,
+            reverse: true,
+        });
+        self.run_op("Discard hunk", op, false, cx);
+    }
+
+    /// The commit message: the summary line, a blank line, the description.
+    pub(crate) fn composed_message(&self, cx: &App) -> String {
+        let summary = self.commit_summary.read(cx).text().trim().to_string();
+        let body = self.commit_message.read(cx).text().trim().to_string();
+        match (summary.is_empty(), body.is_empty()) {
+            (false, false) => format!("{summary}\n\n{body}"),
+            (false, true) => summary,
+            (true, _) => body,
+        }
+    }
+
+    /// Fill the composer from a whole message (first line = summary).
+    pub(crate) fn set_composed_message(&mut self, message: &str, cx: &mut Context<Self>) {
+        let (summary, body) = match message.split_once('\n') {
+            Some((summary, body)) => (summary.trim().to_string(), body.trim().to_string()),
+            None => (message.trim().to_string(), String::new()),
+        };
+        self.commit_summary
+            .update(cx, |ed, cx| ed.set_text(summary, cx));
+        self.commit_message
+            .update(cx, |ed, cx| ed.set_text(body, cx));
+    }
+
+    pub fn move_commit_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.visible_commits.is_empty() {
+            return;
+        }
+        let current = self
+            .selected_commit
+            .as_ref()
+            .and_then(|id| self.visible_commits.iter().position(|c| &c.id == id));
+        let next = match current {
+            Some(ix) => {
+                (ix as isize + delta).clamp(0, self.visible_commits.len() as isize - 1) as usize
+            }
+            None => 0,
+        };
+        let Some(commit) = self.visible_commits.get(next) else {
+            return;
+        };
+        let id = commit.id.clone();
+        self.commit_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        self.select_commit(id, cx);
+    }
+
+    pub fn copy_text(&mut self, label: &str, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.emit_toast(format!("Copied {label}"), false, cx);
+    }
+
+    pub(crate) fn emit_toast(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
+        cx.emit(RepoEvent::Toast { message, is_error });
+    }
+
+    fn busy(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.operation.is_some() {
+            self.emit_toast("Another operation is still running…".to_string(), true, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn run_op(
+        &mut self,
+        label: &str,
+        op: Op,
+        clear_message: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy(cx) {
+            return;
+        }
+        // Invalidate any refresh that started before this operation so its
+        // stale snapshot cannot overwrite the post-operation state.
+        self.load_request += 1;
+        self.loading = false;
+        self.operation = Some(label.to_string());
+        let label = label.to_string();
+        cx.notify();
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let (op_result, snapshot, state) = cx
+                .background_spawn(async move {
+                    let op_result = vcs::run_op(&repo, &op);
+                    let snapshot = vcs::load(&repo);
+                    (
+                        op_result,
+                        snapshot,
+                        crate::watcher::state_fingerprint(&repo),
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.operation = None;
+                this.state_seen = Some(state);
+                this.after_own_activity(cx);
+                match op_result {
+                    Ok(output) => {
+                        if clear_message {
+                            this.amend = false;
+                            this.set_composed_message("", cx);
+                        }
+                        let summary = summarize_output(&output, &label);
+                        this.emit_toast(summary, false, cx);
+                        match snapshot {
+                            Ok(snapshot) => {
+                                this.error = None;
+                                this.apply_snapshot(snapshot, cx);
+                            }
+                            Err(err) => {
+                                this.error = Some(err);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        crate::askpass::note_failure(&err);
+                        this.error = Some(err.clone());
+                        this.emit_toast(truncate_output(&err), true, cx);
+                        if let Ok(snapshot) = snapshot {
+                            this.apply_snapshot(snapshot, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------
+    // Git / jj actions
+    // ------------------------------------------------------------------
+
+    pub fn stage_all(&mut self, cx: &mut Context<Self>) {
+        if self.repo.kind == VcsKind::Git {
+            self.run_op("Stage all", Op::Git(GitOp::StageAll), false, cx);
+        }
+    }
+
+    pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        if self.repo.kind == VcsKind::Git {
+            self.run_op("Unstage all", Op::Git(GitOp::UnstageAll), false, cx);
+        }
+    }
+
+    pub fn stage_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.run_op("Stage file", Op::Git(GitOp::Stage(vec![path])), false, cx);
+    }
+
+    pub fn unstage_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let mut paths = vec![path.clone()];
+        if let Some(file) = self.snapshot.files.iter().find(|f| f.path == path)
+            && let Some(orig) = &file.orig_path
+            && orig != &path
+        {
+            paths.push(orig.clone());
+        }
+        self.run_op("Unstage file", Op::Git(GitOp::Unstage(paths)), false, cx);
+    }
+
+    pub fn commit_current(&mut self, cx: &mut Context<Self>) {
+        let message = self.composed_message(cx);
+        if message.is_empty() {
+            self.emit_toast("Enter a commit message first".to_string(), true, cx);
+            return;
+        }
+        let op = match self.repo.kind {
+            VcsKind::Git => Op::Git(GitOp::Commit {
+                message,
+                amend: self.amend,
+            }),
+            VcsKind::Jj => Op::Jj(JjOp::Commit(message)),
+        };
+        self.run_op("Commit", op, true, cx);
+    }
+
+    pub fn jj_describe(&mut self, cx: &mut Context<Self>) {
+        let message = self.composed_message(cx);
+        if message.is_empty() {
+            self.emit_toast("Enter a description first".to_string(), true, cx);
+            return;
+        }
+        self.run_op("Describe", Op::Jj(JjOp::Describe(message)), true, cx);
+    }
+
+    pub fn jj_new(&mut self, cx: &mut Context<Self>) {
+        self.run_op("New change", Op::Jj(JjOp::New), false, cx);
+    }
+
+    pub fn jj_squash(&mut self, cx: &mut Context<Self>) {
+        self.run_op("Squash", Op::Jj(JjOp::Squash), false, cx);
+    }
+
+    pub fn jj_undo(&mut self, cx: &mut Context<Self>) {
+        self.run_op("Undo", Op::Jj(JjOp::Undo), false, cx);
+    }
+
+    pub fn jj_edit(&mut self, rev: String, cx: &mut Context<Self>) {
+        self.run_op("Edit (checkout)", Op::Jj(JjOp::Edit(rev)), false, cx);
+    }
+
+    pub fn create_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Create branch",
+            Op::Git(GitOp::CreateBranch(name)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn create_bookmark(&mut self, name: String, rev: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Create bookmark",
+            Op::Jj(JjOp::BookmarkCreate { name, rev }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn stash_push(&mut self, message: String, cx: &mut Context<Self>) {
+        self.run_op("Stash", Op::Git(GitOp::StashPush(message)), false, cx);
+    }
+
+    fn stash_id(&self, index: usize) -> Option<String> {
+        self.snapshot.stashes.get(index).map(|s| s.commit.clone())
+    }
+
+    pub fn stash_pop(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self.stash_id(index);
+        self.run_op(
+            "Pop stash",
+            Op::Git(GitOp::StashPop { index, id }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn stash_drop(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self.stash_id(index);
+        self.run_op(
+            "Drop stash",
+            Op::Git(GitOp::StashDrop { index, id }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn stash_drop_at(&mut self, index: usize, id: Option<String>, cx: &mut Context<Self>) {
+        self.run_op(
+            "Drop stash",
+            Op::Git(GitOp::StashDrop { index, id }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn checkout_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Checkout",
+            Op::Shared(SharedOp::CheckoutBranch(name)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn fetch(&mut self, cx: &mut Context<Self>) {
+        match self.repo.kind {
+            VcsKind::Git => self.run_op("Fetch", Op::Git(GitOp::Fetch), false, cx),
+            VcsKind::Jj => self.run_op("Fetch", Op::Jj(JjOp::GitFetch), false, cx),
+        }
+    }
+
+    pub fn pull(&mut self, cx: &mut Context<Self>) {
+        if self.repo.kind == VcsKind::Git {
+            self.run_op("Pull", Op::Git(GitOp::Pull), false, cx);
+        }
+    }
+
+    pub fn push(&mut self, cx: &mut Context<Self>) {
+        match self.repo.kind {
+            VcsKind::Git => self.run_op("Push", Op::Git(GitOp::Push), false, cx),
+            VcsKind::Jj => self.run_op("Push", Op::Jj(JjOp::GitPush), false, cx),
+        }
+    }
+
+    pub fn execute_discard(
+        &mut self,
+        path: String,
+        orig_path: Option<String>,
+        untracked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_op(
+            "Discard file",
+            Op::Git(GitOp::DiscardFile {
+                path,
+                orig_path,
+                untracked,
+            }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn execute_jj_restore(
+        &mut self,
+        path: String,
+        orig_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // A rename is undone on both sides: the new path goes, the old returns.
+        let mut paths = vec![path];
+        paths.extend(orig_path.filter(|orig| !paths.contains(orig)));
+        self.run_op("Restore file", Op::Jj(JjOp::RestoreFiles(paths)), false, cx);
+    }
+
+    pub fn execute_delete_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Delete branch",
+            Op::Git(GitOp::DeleteBranch(name)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn execute_delete_bookmark(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Delete bookmark",
+            Op::Jj(JjOp::BookmarkDelete(name)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn execute_abandon(&mut self, id: String, cx: &mut Context<Self>) {
+        self.run_op("Abandon commit", Op::Jj(JjOp::Abandon(id)), false, cx);
+    }
+
+    // ------------------------------------------------------------------
+    // Dialogs
+    // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // Extended operations (SourceGit parity)
+    // ------------------------------------------------------------------
+
+    pub fn create_branch_at(&mut self, name: String, rev: String, cx: &mut Context<Self>) {
+        let op = match self.repo.kind {
+            VcsKind::Git => Op::Shared(SharedOp::BranchAt { name, rev }),
+            VcsKind::Jj => Op::Jj(JjOp::BookmarkCreate { name, rev }),
+        };
+        self.run_op("Create branch", op, false, cx);
+    }
+
+    pub fn create_tag(&mut self, name: String, rev: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Create tag",
+            Op::Shared(SharedOp::CreateTag { name, rev }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn delete_tag(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Delete tag",
+            Op::Shared(SharedOp::DeleteTag(name)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn add_remote(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Add remote",
+            Op::Shared(SharedOp::AddRemote { name, url }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn remove_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Remove remote",
+            Op::Shared(SharedOp::RemoveRemote(name)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn fetch_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Fetch remote",
+            Op::Shared(SharedOp::FetchRemote(name)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn prune_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        self.run_op("Prune remote", Op::Git(GitOp::PruneRemote(name)), false, cx);
+    }
+
+    pub fn stash_apply(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self.stash_id(index);
+        self.run_op(
+            "Apply stash",
+            Op::Git(GitOp::StashApply { index, id }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn stash_clear(&mut self, cx: &mut Context<Self>) {
+        self.run_op("Clear stashes", Op::Git(GitOp::StashClear), false, cx);
+    }
+
+    pub fn checkout_detached(&mut self, rev: String, cx: &mut Context<Self>) {
+        let op = match self.repo.kind {
+            VcsKind::Git => Op::Shared(SharedOp::CheckoutDetached(rev)),
+            VcsKind::Jj => Op::Jj(JjOp::Edit(rev)),
+        };
+        self.run_op("Checkout", op, false, cx);
+    }
+
+    pub fn cherry_pick(&mut self, rev: String, cx: &mut Context<Self>) {
+        self.run_op("Cherry-pick", Op::Git(GitOp::CherryPick(rev)), false, cx);
+    }
+
+    pub fn revert_commit(&mut self, rev: String, cx: &mut Context<Self>) {
+        self.run_op("Revert", Op::Git(GitOp::Revert(rev)), false, cx);
+    }
+
+    pub fn reset_to(&mut self, rev: String, mode: ResetMode, cx: &mut Context<Self>) {
+        self.run_op("Reset", Op::Git(GitOp::Reset { rev, mode }), false, cx);
+    }
+
+    pub fn merge_commit(&mut self, rev: String, cx: &mut Context<Self>) {
+        self.run_op("Merge", Op::Git(GitOp::Merge(rev)), false, cx);
+    }
+
+    pub fn rebase_onto(&mut self, rev: String, cx: &mut Context<Self>) {
+        self.run_op("Rebase", Op::Git(GitOp::Rebase(rev)), false, cx);
+    }
+
+    pub fn continue_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.snapshot.in_progress else {
+            self.emit_toast("No operation is in progress".to_string(), true, cx);
+            return;
+        };
+        self.run_op(
+            "Continue",
+            Op::Git(GitOp::ContinueOperation(kind)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn abort_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.snapshot.in_progress else {
+            self.emit_toast("No operation is in progress".to_string(), true, cx);
+            return;
+        };
+        self.run_op("Abort", Op::Git(GitOp::AbortOperation(kind)), false, cx);
+    }
+
+    pub fn request_abort_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.snapshot.in_progress else {
+            self.emit_toast("No operation is in progress".to_string(), true, cx);
+            return;
+        };
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: format!("Abort {}", kind.name()),
+            message: format!(
+                "Abort the in-progress {}? Conflict resolution done so far will be discarded.",
+                kind.name()
+            ),
+            confirm_label: format!("Abort {}", kind.name()),
+            kind: ConfirmKind::AbortOperation { tab },
+        }));
+    }
+
+    pub fn skip_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.snapshot.in_progress else {
+            self.emit_toast("No operation is in progress".to_string(), true, cx);
+            return;
+        };
+        if kind == InProgressKind::Merge {
+            self.emit_toast(
+                "Skip is not supported for a merge in progress".to_string(),
+                true,
+                cx,
+            );
+            return;
+        }
+        self.run_op("Skip", Op::Git(GitOp::SkipOperation(kind)), false, cx);
+    }
+
+    pub fn duplicate_commit(&mut self, rev: String, cx: &mut Context<Self>) {
+        self.run_op("Duplicate", Op::Jj(JjOp::Duplicate(rev)), false, cx);
+    }
+
+    pub fn new_child_commit(&mut self, rev: String, cx: &mut Context<Self>) {
+        self.run_op("New child change", Op::Jj(JjOp::NewChild(rev)), false, cx);
+    }
+
+    pub fn prompt_branch_at(&mut self, rev: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let short: String = rev.chars().take(8).collect();
+        let noun = if self.repo.kind == VcsKind::Jj {
+            "bookmark"
+        } else {
+            "branch"
+        };
+        let input = cx.new(|cx| Editor::new("branch-name", false, cx));
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Create branch at commit".to_string(),
+            description: format!("Create a {noun} at {short}."),
+            confirm_label: "Create".to_string(),
+            input,
+            kind: PromptKind::BranchAt { tab, rev },
+        }));
+    }
+
+    pub fn prompt_new_tag(&mut self, rev: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let short: String = rev.chars().take(8).collect();
+        let input = cx.new(|cx| Editor::new("tag-name", false, cx));
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Create tag".to_string(),
+            description: format!("Create a new tag at {short}."),
+            confirm_label: "Create tag".to_string(),
+            input,
+            kind: PromptKind::NewTag { tab, rev },
+        }));
+    }
+
+    pub fn prompt_save_patch(&mut self, rev: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let short: String = rev.chars().take(8).collect();
+        let input = cx.new(|cx| Editor::new("~/commit.patch", false, cx));
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Save commit as patch".to_string(),
+            description: format!("Write the patch for {short} to a file."),
+            confirm_label: "Save patch".to_string(),
+            input,
+            kind: PromptKind::SavePatch { tab, rev },
+        }));
+    }
+
+    pub fn prompt_add_remote(&mut self, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| Editor::new("name url", false, cx));
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Add remote".to_string(),
+            description: "Enter a remote name and URL, e.g. `origin https://example.com/repo.git`."
+                .to_string(),
+            confirm_label: "Add remote".to_string(),
+            input,
+            kind: PromptKind::AddRemote { tab },
+        }));
+    }
+
+    pub fn request_delete_tag(&mut self, name: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Delete tag".to_string(),
+            message: format!("Delete tag `{name}`?"),
+            confirm_label: "Delete".to_string(),
+            kind: ConfirmKind::DeleteTag { tab, name },
+        }));
+    }
+
+    pub fn request_remove_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Remove remote".to_string(),
+            message: format!("Remove remote `{name}` and its remote-tracking refs?"),
+            confirm_label: "Remove".to_string(),
+            kind: ConfirmKind::RemoveRemote { tab, name },
+        }));
+    }
+
+    pub fn request_clear_stashes(&mut self, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Clear stashes".to_string(),
+            message: "Delete all stashes? This cannot be undone.".to_string(),
+            confirm_label: "Clear all".to_string(),
+            kind: ConfirmKind::ClearStashes { tab },
+        }));
+    }
+
+    pub fn request_reset(
+        &mut self,
+        rev: String,
+        mode: ResetMode,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = cx.entity();
+        let (title, message, confirm_label) = match mode {
+            ResetMode::Soft => (
+                "Soft reset",
+                format!("Move HEAD to `{label}` keeping changes staged and in the working tree?"),
+                "Reset --soft",
+            ),
+            ResetMode::Mixed => (
+                "Mixed reset",
+                format!(
+                    "Move HEAD to `{label}` and reset the index while keeping working-tree changes?"
+                ),
+                "Reset --mixed",
+            ),
+            ResetMode::Hard => (
+                "Hard reset",
+                format!("Hard reset HEAD to `{label}`? Uncommitted changes will be discarded."),
+                "Reset --hard",
+            ),
+        };
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: title.to_string(),
+            message,
+            confirm_label: confirm_label.to_string(),
+            kind: ConfirmKind::Reset { tab, rev, mode },
+        }));
+    }
+
+    pub fn request_rebase(&mut self, rev: String, label: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Rebase".to_string(),
+            message: format!(
+                "Rebase the current branch onto `{label}`? This rewrites the current branch's commits."
+            ),
+            confirm_label: "Rebase".to_string(),
+            kind: ConfirmKind::Rebase { tab, rev },
+        }));
+    }
+
+    pub fn request_discard_file(&mut self, file: &ChangedFile, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let (title, message, confirm_label, kind) = match self.repo.kind {
+            VcsKind::Git => {
+                let untracked = file.status == FileStatus::Untracked;
+                let message = if untracked && file.path.ends_with('/') {
+                    format!(
+                        "Permanently delete the untracked folder `{}` and everything in it?",
+                        file.path
+                    )
+                } else if untracked {
+                    format!("Permanently delete untracked file `{}`?", file.path)
+                } else {
+                    format!("Discard all changes to `{}`?", file.path)
+                };
+                (
+                    "Discard changes".to_string(),
+                    message,
+                    "Discard".to_string(),
+                    ConfirmKind::DiscardFile {
+                        tab,
+                        path: file.path.clone(),
+                        orig_path: file.orig_path.clone(),
+                        untracked,
+                    },
+                )
+            }
+            VcsKind::Jj => (
+                "Restore file".to_string(),
+                format!("Restore `{}` from its parent revision?", file.path),
+                "Restore".to_string(),
+                ConfirmKind::RestoreJjFile {
+                    tab,
+                    path: file.path.clone(),
+                    orig_path: file.orig_path.clone(),
+                },
+            ),
+        };
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title,
+            message,
+            confirm_label,
+            kind,
+        }));
+    }
+
+    pub fn request_delete_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let (title, message, confirm_label, kind) = match self.repo.kind {
+            VcsKind::Git => (
+                "Delete branch".to_string(),
+                format!("Force-delete local branch `{name}`?"),
+                "Delete".to_string(),
+                ConfirmKind::DeleteBranch { tab, name },
+            ),
+            VcsKind::Jj => (
+                "Delete bookmark".to_string(),
+                format!("Delete bookmark `{name}`?"),
+                "Delete".to_string(),
+                ConfirmKind::DeleteBookmark { tab, name },
+            ),
+        };
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title,
+            message,
+            confirm_label,
+            kind,
+        }));
+    }
+
+    pub fn request_abandon(&mut self, id: String, label: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Abandon commit".to_string(),
+            message: format!("Abandon commit `{label}`? Its descendants will be rebased."),
+            confirm_label: "Abandon".to_string(),
+            kind: ConfirmKind::AbandonCommit { tab, id },
+        }));
+    }
+
+    pub fn request_drop_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let message = self
+            .snapshot
+            .stashes
+            .get(index)
+            .map(|s| format!("Drop stash `{}` ({})?", index, s.message))
+            .unwrap_or_else(|| format!("Drop stash #{index}?"));
+        let id = self.stash_id(index);
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Drop stash".to_string(),
+            message,
+            confirm_label: "Drop".to_string(),
+            kind: ConfirmKind::DropStash { tab, index, id },
+        }));
+    }
+
+    pub fn prompt_new_branch(&mut self, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| Editor::new("branch-name", false, cx));
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "New branch".to_string(),
+            description: "Create a branch at HEAD and switch to it.".to_string(),
+            confirm_label: "Create branch".to_string(),
+            input,
+            kind: PromptKind::NewBranch { tab },
+        }));
+    }
+
+    pub fn prompt_new_bookmark(&mut self, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let rev = self
+            .selected_commit
+            .clone()
+            .unwrap_or_else(|| "@".to_string());
+        let short_rev: String = rev.chars().take(8).collect();
+        let input = cx.new(|cx| Editor::new("bookmark-name", false, cx));
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Create bookmark".to_string(),
+            description: format!("Create a bookmark at revision {short_rev}."),
+            confirm_label: "Create bookmark".to_string(),
+            input,
+            kind: PromptKind::NewBookmark { tab, rev },
+        }));
+    }
+
+    pub fn prompt_stash_push(&mut self, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| Editor::new("Optional stash message", false, cx));
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Stash changes".to_string(),
+            description: "Save tracked modifications to the stash.".to_string(),
+            confirm_label: "Stash".to_string(),
+            input,
+            kind: PromptKind::StashPush { tab },
+        }));
+    }
+}
+
+fn resolve_selection_after_snapshot(
+    kind: VcsKind,
+    commits: &[Commit],
+    selected_id: Option<&str>,
+    previous_change_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = selected_id
+        && commits.iter().any(|commit| commit.id == id)
+    {
+        return Some(id.to_string());
+    }
+    if kind == VcsKind::Jj
+        && let Some(change_id) = previous_change_id
+        && let Some(matched) = commits
+            .iter()
+            .find(|commit| commit.change_id.as_deref() == Some(change_id))
+    {
+        // jj rewrites working-copy/descendant commit ids on every snapshot;
+        // preserve selection by stable change id when possible.
+        return Some(matched.id.clone());
+    }
+    commits.first().map(|commit| commit.id.clone())
+}
+
+fn truncate_output(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "Operation failed".to_string();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let joined = if lines.len() > 4 {
+        lines[..4].join("\n")
+    } else {
+        trimmed.to_string()
+    };
+    if joined.chars().count() > 400 {
+        joined.chars().take(400).collect::<String>() + "…"
+    } else {
+        joined
+    }
+}
+
+fn summarize_output(output: &str, label: &str) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return format!("{label} completed");
+    }
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    if first_line.chars().count() > 140 {
+        first_line.chars().take(140).collect::<String>() + "…"
+    } else {
+        first_line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Commit, VcsKind, resolve_selection_after_snapshot};
+
+    fn commit(id: &str, change_id: &str) -> Commit {
+        Commit {
+            id: id.to_string(),
+            short_id: id.chars().take(7).collect(),
+            change_id: Some(change_id.to_string()),
+            parents: Vec::new(),
+            author: "Tester".to_string(),
+            author_email: "tester@example.com".to_string(),
+            date: String::new(),
+            summary: String::new(),
+            refs: Vec::new(),
+            is_working_copy: false,
+            conflicted: false,
+        }
+    }
+
+    #[test]
+    fn jj_selection_survives_commit_id_rewrite_via_change_id() {
+        let commits = vec![commit("new0", "bbb"), commit("new1", "aaa")];
+        // Old selected id "old1" was rewritten to the second commit "new1"
+        // with the same change id.
+        assert_eq!(
+            resolve_selection_after_snapshot(VcsKind::Jj, &commits, Some("old1"), Some("aaa"))
+                .as_deref(),
+            Some("new1")
+        );
+        // Unknown change id falls back to the first commit.
+        assert_eq!(
+            resolve_selection_after_snapshot(VcsKind::Jj, &commits, Some("old1"), Some("zzz"))
+                .as_deref(),
+            Some("new0")
+        );
+        // Still-existing id remains selected.
+        assert_eq!(
+            resolve_selection_after_snapshot(VcsKind::Jj, &commits, Some("new0"), Some("aaa"))
+                .as_deref(),
+            Some("new0")
+        );
+    }
+
+    #[test]
+    fn git_selection_only_matches_commit_id() {
+        let commits = vec![commit("new1", "aaa"), commit("new0", "bbb")];
+        assert_eq!(
+            resolve_selection_after_snapshot(VcsKind::Git, &commits, Some("old1"), Some("aaa"))
+                .as_deref(),
+            Some("new1")
+        );
+        assert_eq!(
+            resolve_selection_after_snapshot(VcsKind::Git, &commits, Some("new0"), Some("aaa"))
+                .as_deref(),
+            Some("new0")
+        );
+    }
+}
