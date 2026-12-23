@@ -3,7 +3,6 @@
 use super::*;
 use anyhow::{Result, bail, ensure};
 use gix::{ObjectId, Repository, remote::Direction};
-use std::fmt::Write as _;
 
 pub(super) fn read(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData> {
     let mut repo = open_native(cwd)?;
@@ -55,7 +54,13 @@ fn history(
         if let Some(name) = full.strip_prefix("refs/tags/") {
             tags.push(name.to_owned());
             label = format!("tag: {name}");
-            id = reference.peel_to_commit()?.id;
+            // Tags of trees or blobs are listed but, as in `git log --tags`,
+            // are no history tips.
+            let target = reference.peel_to_id()?.detach();
+            if repo.find_header(target)?.kind() != gix::object::Kind::Commit {
+                continue;
+            }
+            id = target;
         } else if let Some(name) = full
             .strip_prefix("refs/heads/")
             .or_else(|| full.strip_prefix("refs/remotes/"))
@@ -94,43 +99,141 @@ fn history(
         labels.entry(id).or_default().push("HEAD".into());
     }
 
-    let raw = walk_history(repo, tips, labels)
-        .or_else(|_| read_history(cwd).map_err(anyhow::Error::msg))?;
+    let raw = match walk_history(repo, tips, labels) {
+        Ok(raw) => raw,
+        #[cfg(test)]
+        Err(err) if STRICT.get() => return Err(err),
+        Err(_) => read_history(cwd).map_err(anyhow::Error::msg)?,
+    };
     Ok((raw, branches, tags))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: fail instead of falling back to `git log`, to prove the
+    /// native walk itself matches.
+    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Rows shown in the history (as `git log -n 600`).
+const ROWS: usize = 600;
+/// Commits collected before ordering: enough that the first `ROWS` of the
+/// window match a walk of the whole history unless commit dates are skewed
+/// (a child dated before its parent across the window's edge).
+const WINDOW: usize = ROWS * 2;
+
+/// What a history row needs from a commit.
+struct Node {
+    time: i64,
+    parents: Vec<ObjectId>,
+    row: String,
+}
+
+/// `git log --date-order -n 600` over `tips`, in process and in bounded
+/// time. This is git's own algorithm (revision.c `limit_list`, commit.c
+/// `sort_in_topological_order`) applied to the newest `WINDOW` commits:
+///
+/// 1. Collect commits newest first by committer date from the tips, in the
+///    order git lists them; ties keep insertion order, as git's date-sorted
+///    list and priority queue do.
+/// 2. Emit them by committer date, a commit only once all of its children
+///    in the window have been emitted.
+///
+/// No commit-graph is needed, and the walk never visits the whole history.
 fn walk_history(
     repo: &Repository,
     tips: Vec<ObjectId>,
     mut labels: HashMap<ObjectId, Vec<String>>,
 ) -> Result<String> {
-    // Without generation numbers Topo can walk every ancestor before
-    // yielding a single row. Bound that work and let git log take over.
-    let visited = std::cell::Cell::new(0usize);
-    const MAX_VISITS: usize = 4096;
-    let walk = gix::traverse::commit::topo::Builder::new(&repo.objects)
-        .with_tips(tips)
-        .with_commit_graph(repo.commit_graph_if_enabled()?)
-        .with_predicate(|_| {
-            visited.set(visited.get() + 1);
-            visited.get() <= MAX_VISITS
-        })
-        .build()?;
-    let mut raw = String::new();
-    for info in walk.take(600) {
-        ensure!(visited.get() <= MAX_VISITS, "unbounded history walk");
-        let commit = repo.find_commit(info?.id)?;
-        let author = commit.author()?;
-        ensure!(
-            commit.decode()?.encoding.is_none(),
-            "encoded commit message"
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut nodes: HashMap<ObjectId, Node> = HashMap::new();
+    let load = |nodes: &mut HashMap<ObjectId, Node>, id: ObjectId| -> Result<i64> {
+        if let Some(node) = nodes.get(&id) {
+            return Ok(node.time);
+        }
+        let commit = repo.find_commit(id)?;
+        let decoded = commit.decode()?;
+        ensure!(decoded.encoding.is_none(), "encoded commit message");
+        let parents: Vec<ObjectId> = decoded.parents().collect();
+        let author = decoded.author()?;
+        let time = decoded.committer()?.time()?.seconds;
+        let row = format!(
+            "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f",
+            id,
+            parents
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+            author.name,
+            author.email,
+            author.time()?.seconds,
+            subject(decoded.message),
         );
-        let parents = commit
-            .parent_ids()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut refs = labels.remove(&commit.id).unwrap_or_default();
+        nodes.insert(id, Node { time, parents, row });
+        Ok(time)
+    };
+
+    // 1. The newest commits, by (committer date, insertion order).
+    let mut queue = BinaryHeap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut counter = 0u64;
+    for tip in tips {
+        if seen.insert(tip) {
+            queue.push((load(&mut nodes, tip)?, Reverse(counter), tip));
+            counter += 1;
+        }
+    }
+    let mut window: Vec<ObjectId> = Vec::new();
+    while window.len() < WINDOW
+        && let Some((_, _, id)) = queue.pop()
+    {
+        window.push(id);
+        let parents = nodes[&id].parents.clone();
+        for parent in parents {
+            if seen.insert(parent) {
+                queue.push((load(&mut nodes, parent)?, Reverse(counter), parent));
+                counter += 1;
+            }
+        }
+    }
+
+    // 2. Topological order by date within the window.
+    let in_window: std::collections::HashSet<ObjectId> = window.iter().copied().collect();
+    let mut children: HashMap<ObjectId, usize> = HashMap::new();
+    for id in &window {
+        for parent in &nodes[id].parents {
+            if in_window.contains(parent) {
+                *children.entry(*parent).or_default() += 1;
+            }
+        }
+    }
+    let mut ready = BinaryHeap::new();
+    let mut counter = 0u64;
+    for id in &window {
+        if !children.contains_key(id) {
+            ready.push((nodes[id].time, Reverse(counter), *id));
+            counter += 1;
+        }
+    }
+    let mut raw = String::new();
+    let mut emitted = 0;
+    while emitted < ROWS
+        && let Some((_, _, id)) = ready.pop()
+    {
+        let node = &nodes[&id];
+        for parent in &node.parents {
+            if let Some(count) = children.get_mut(parent) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push((nodes[parent].time, Reverse(counter), *parent));
+                    counter += 1;
+                }
+            }
+        }
+        let mut refs = labels.remove(&id).unwrap_or_default();
         refs.reverse();
         if let Some(pos) = refs.iter().position(|name| name.starts_with("HEAD -> ")) {
             refs[..=pos].rotate_right(1);
@@ -138,41 +241,67 @@ fn walk_history(
         if !raw.is_empty() {
             raw.push('\n');
         }
-        write!(
-            raw,
-            "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e",
-            commit.id,
-            parents,
-            author.name,
-            author.email,
-            author.time()?.seconds,
-            commit.message()?.summary(),
-            refs.join(", ")
-        )?;
+        raw.push_str(&node.row);
+        raw.push_str(&refs.join(", "));
+        raw.push('\x1e');
+        emitted += 1;
     }
-    ensure!(visited.get() <= MAX_VISITS, "unbounded history walk");
     Ok(raw)
 }
 
+/// A commit's subject exactly as `git log --format=%s` prints it
+/// (pretty.c `format_subject`): leading blank lines skipped, then the first
+/// paragraph's lines joined with spaces, each without trailing whitespace
+/// but with its leading whitespace kept.
+fn subject(message: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut started = false;
+    for line in message.split(|b| *b == b'\n') {
+        let trimmed = line.trim_ascii_end();
+        if trimmed.is_empty() {
+            if started {
+                break;
+            }
+            continue;
+        }
+        if started {
+            out.push(b' ');
+        }
+        out.extend_from_slice(trimmed);
+        started = true;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Remotes and their URLs exactly as configured (as `git remote -v` prints
+/// them). gix's parsed URLs are not used: re-serializing changes them (it
+/// lowercases hosts, which breaks case-sensitive ones such as `rad://`).
 fn remotes(repo: &Repository) -> Result<Vec<RemoteInfo>> {
-    repo.remote_names()
+    let config = repo.config_snapshot();
+    let file = config.plumbing();
+    // `url.<base>.insteadOf` rewrites what git shows; let git apply them.
+    ensure!(
+        file.sections_by_name("url")
+            .is_none_or(|mut s| s.next().is_none()),
+        "URL rewriting (insteadOf) is configured"
+    );
+    let last = |key: String| {
+        file.strings(key.as_str())
+            .and_then(|values| values.last().map(|v| v.to_string()))
+    };
+    Ok(repo
+        .remote_names()
         .into_iter()
-        .map(|name| {
-            let remote = repo.find_remote(&name)?;
-            let url = |dir| {
-                remote
-                    .urls(dir)
-                    .last()
-                    .map(|url| url.to_bstring().to_string())
-                    .unwrap_or_default()
-            };
-            Ok(RemoteInfo {
+        .filter_map(|name| {
+            let fetch = last(format!("remote.{name}.url"))?;
+            let push = last(format!("remote.{name}.pushurl")).unwrap_or_else(|| fetch.clone());
+            Some(RemoteInfo {
                 name: name.to_string(),
-                fetch_url: url(Direction::Fetch),
-                push_url: url(Direction::Push),
+                fetch_url: fetch,
+                push_url: push,
             })
         })
-        .collect()
+        .collect())
 }
 
 fn stashes(repo: &Repository) -> Result<Vec<Stash>> {
@@ -187,7 +316,7 @@ fn stashes(repo: &Repository) -> Result<Vec<Stash>> {
             out.push(Stash {
                 id: format!("stash@{{{idx}}}"),
                 commit: commit.id.to_string(),
-                message: commit.message()?.summary().to_string(),
+                message: subject(commit.decode()?.message),
             });
         }
     }
@@ -281,7 +410,18 @@ fn files(repo: &Repository) -> Result<Vec<ChangedFile>> {
                     Some(Summary::Modified) => FileStatus::Modified,
                     _ => bail!("use porcelain for complex worktree changes"),
                 };
-                (change.rela_path().to_string(), status, false)
+                let mut path = change.rela_path().to_string();
+                // An untracked directory listed whole is a nested repository;
+                // git names it `dir/`, which is how folders are told apart.
+                if status == FileStatus::Untracked
+                    && !path.ends_with('/')
+                    && repo.workdir().is_some_and(|root| {
+                        std::fs::symlink_metadata(root.join(&path)).is_ok_and(|m| m.is_dir())
+                    })
+                {
+                    path.push('/');
+                }
+                (path, status, false)
             }
         };
         let file = ChangedFile {
@@ -470,5 +610,164 @@ mod tests {
                 .iter()
                 .any(|f| f.orig_path.as_deref() == Some("tracked.txt"))
         );
+    }
+
+    /// Compare the in-process snapshot with the CLI one, field by field.
+    fn assert_parity(dir: &Path) -> (Duration, Duration) {
+        // The native walk and status on their own (no CLI fallback).
+        STRICT.set(true);
+        let started = std::time::Instant::now();
+        let native = read(dir, &|_| {});
+        let native_time = started.elapsed();
+        STRICT.set(false);
+        let native = native.unwrap_or_else(|e| panic!("{}: gix failed: {e}", dir.display()));
+        // Submodules, sparse indexes, conflicts and renames use the CLI.
+        let native_status = match status(dir) {
+            Ok(status) => Some(status),
+            Err(err) => {
+                println!("{}: status uses git ({err})", dir.display());
+                None
+            }
+        };
+        let started = std::time::Instant::now();
+        let cli = read_cli(dir, &|_| {}).unwrap();
+        let cli_time = started.elapsed();
+        let rows = |raw: &str| {
+            raw.split('\x1e')
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let (native_rows, cli_rows) = (rows(&native.raw), rows(&cli.raw));
+        assert_eq!(
+            native_rows.len(),
+            cli_rows.len(),
+            "{}: row count",
+            dir.display()
+        );
+        for (ix, (a, b)) in native_rows.iter().zip(&cli_rows).enumerate() {
+            assert_eq!(a, b, "{}: history row {ix}", dir.display());
+        }
+        if let Some(native_status) = native_status {
+            assert_eq!(
+                native_status.files,
+                cli.status.files,
+                "{}: status",
+                dir.display()
+            );
+        }
+        assert_eq!(native.status.upstream, cli.status.upstream);
+        assert_eq!(
+            (native.status.ahead, native.status.behind),
+            (cli.status.ahead, cli.status.behind)
+        );
+        assert_eq!(native.status.branch, cli.status.branch);
+        assert_eq!(native.tags, cli.tags, "{}: tags", dir.display());
+        let names = |b: &[Branch]| {
+            b.iter()
+                .map(|b| (b.name.clone(), b.is_current, b.is_remote))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&native.branches),
+            names(&cli.branches),
+            "{}: branches",
+            dir.display()
+        );
+        let stashes = |s: &[Stash]| {
+            s.iter()
+                .map(|s| (s.id.clone(), s.commit.clone(), s.message.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stashes(&native.stashes), stashes(&cli.stashes));
+        let remotes = |r: &[RemoteInfo]| {
+            r.iter()
+                .map(|r| (r.name.clone(), r.fetch_url.clone(), r.push_url.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(remotes(&native.remotes), remotes(&cli.remotes));
+        (native_time, cli_time)
+    }
+
+    #[test]
+    fn date_order_matches_git_with_equal_timestamps_across_branches() {
+        // A rebase or scripted import gives many commits the same date:
+        // the order then rests on git's tie-breaking alone.
+        let dir = init("ties");
+        let git = |args: &[&str]| git(&dir, args);
+        git(&["commit", "--allow-empty", "-qm", "Root"]);
+        for branch in ["a", "b", "c"] {
+            git(&["switch", "-q", "-c", branch, "main"]);
+            for n in 0..4 {
+                git(&["commit", "--allow-empty", "-qm", &format!("{branch}{n}")]);
+            }
+        }
+        git(&["switch", "-q", "main"]);
+        git(&["merge", "-q", "--no-ff", "-m", "Merge a", "a"]);
+        git(&["merge", "-q", "--no-ff", "-m", "Merge c", "c"]);
+        git(&["tag", "-a", "t1", "-m", "Tag", "b~2"]);
+        // A tag of a tree is listed, but is no history tip.
+        let tree = String::from_utf8(
+            git_cmd(&dir, &["rev-parse", "HEAD^{tree}"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        git(&["tag", "tree-tag", tree.trim()]);
+        assert_parity(&dir);
+        git(&["switch", "--detach", "-q", "b~1"]);
+        assert_parity(&dir);
+    }
+
+    #[test]
+    fn history_is_bounded_past_the_window() {
+        // More commits than the window: the first 600 still match git.
+        let dir = init("long");
+        let script = (0..1500)
+            .map(|n| {
+                let message = format!("{n}\n");
+                format!(
+                    "commit refs/heads/main\ncommitter T <t@x> {} +0000\ndata {}\n{message}",
+                    1_600_000_000 + n,
+                    message.len()
+                )
+            })
+            .collect::<String>();
+        let mut child = git_cmd(&dir, &["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        git(&dir, &["reset", "-q", "--hard"]);
+        assert_parity(&dir);
+    }
+
+    /// Real repositories: `KATANA_PARITY_REPOS=/a:/b cargo test --release
+    /// parity_on_real_repositories -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn parity_on_real_repositories() {
+        let list = std::env::var("KATANA_PARITY_REPOS").expect("KATANA_PARITY_REPOS");
+        for dir in std::env::split_paths(&list) {
+            let _ = assert_parity(&dir);
+            let (native, cli) = assert_parity(&dir);
+            println!("{}: gix {native:.1?}, cli {cli:.1?}", dir.display());
+        }
+    }
+
+    #[test]
+    fn subjects_follow_git_format_subject() {
+        assert_eq!(subject(b" Update tests\n\nBody"), " Update tests");
+        assert_eq!(subject(b"\n\n  \nFirst\nsecond  \n\nbody"), "First second");
+        assert_eq!(subject(b"Trailing\t \r\n"), "Trailing");
+        assert_eq!(subject(b""), "");
     }
 }

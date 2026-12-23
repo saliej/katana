@@ -1133,7 +1133,23 @@ static REPO_COMMAND_LOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<
 static ACTIVE_CHILDREN: std::sync::LazyLock<Mutex<HashMap<i32, bool>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Helper processes started so far (for `KATANA_TRACE_LOAD`).
+static SPAWNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn processes_spawned() -> u64 {
+    SPAWNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `KATANA_TRACE_LOAD=1` logs how each Git load went (stderr).
+pub(crate) fn trace_loads() -> bool {
+    static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("KATANA_TRACE_LOAD").is_ok_and(|v| !v.is_empty() && v != "0")
+    });
+    *TRACE
+}
+
 fn register_child(pid: u32, is_write: bool) {
+    SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut active) = ACTIVE_CHILDREN.lock() {
         active.insert(pid as i32, is_write);
     }

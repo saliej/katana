@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/opensec-git/katana"
 
 [dependencies]
-gix = { version = "0.91", default-features = false, features = ["sha1", "revision", "status"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "revision", "status", "parallel"] }
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "6aa42c98805f7eddafad72376316d0c75cbb0975" }
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "6aa42c98805f7eddafad72376316d0c75cbb0975", features = ["font-kit", "wayland", "x11"] }
 anyhow = "1"

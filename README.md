@@ -387,14 +387,26 @@ the session.
 
 ### Git startup and history cache
 
-Opening a Git tab uses `gix` to read history, branches, tags, stashes, remotes
-and working tree status in process. The history walk preserves Git's date
-order and falls back to `git log` if it needs to visit more than 4,096 commits
-to produce the first 600 rows. Git handles complex status queries such as
-conflicts and renames. Shallow repositories and unsupported layouts fall back
-to the CLI loader. Refreshes and snapshots after writes still use Git.
-Both paths list individual untracked files, matching `git status -uall` even
-if `status.showUntrackedFiles` is set to `no`.
+Loading a Git repository (opening a tab, every refresh, and the snapshot
+after an operation) reads history, branches, tags, stashes, remotes and
+working tree status in process with `gix`, so it starts no `git` processes:
+these are slow to start on Windows. The history is `git log --date-order` for
+the newest 600 commits, computed with Git's own algorithm over the newest
+1,200 commits, so it needs no commit-graph and never walks the whole history;
+it differs from Git only when commit dates are skewed across that window.
+Git (the CLI loader) still handles what gix does not: conflicts, renames,
+mode changes, submodules, sparse indexes, intent-to-add entries, URL
+rewriting (`insteadOf`), shallow repositories and encoded commit messages.
+Writes and patches always use Git. Both loaders list individual untracked
+files, matching `git status -uall` even if `status.showUntrackedFiles` is set
+to `no`.
+
+`KATANA_TRACE_LOAD=1` logs every load to stderr: time to the first rows,
+time to the full snapshot, which loader ran (and why gix was not used), and
+how many helper processes it started. To compare the two loaders on your own
+repositories, run
+`KATANA_PARITY_REPOS=/path/a:/path/b cargo test --release parity_on_real_repositories -- --ignored --nocapture`
+(`;`-separated on Windows); it fails on any difference and prints timings.
 
 When a Git tab opens, Katana shows the last known commits while Git reads
 the current history and repository status. Branch labels and tags appear

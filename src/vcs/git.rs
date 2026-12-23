@@ -419,6 +419,34 @@ fn prune_history(dir: &Path) {
     }
 }
 
+fn history_hash(raw: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The hash of each history cache file as this process last wrote or read
+/// it, so refreshes rewrite it only when the history changed.
+static WRITTEN: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn last_written(path: &Path) -> Option<u64> {
+    WRITTEN.lock().ok()?.get(path).copied()
+}
+
+fn remember_written(path: &Path, hash: u64) {
+    if let Ok(mut written) = WRITTEN.lock() {
+        written.insert(path.to_path_buf(), hash);
+    }
+}
+
+fn forget_written(path: &Path) {
+    if let Ok(mut written) = WRITTEN.lock() {
+        written.remove(path);
+    }
+}
+
 fn cached_history(path: &Path) -> Option<String> {
     let mut raw = String::new();
     let file = std::fs::File::open(path).ok()?;
@@ -535,13 +563,13 @@ fn parse_remotes(raw: &str) -> Vec<RemoteInfo> {
 
 fn load_branches(cwd: &Path) -> Result<Vec<Branch>, String> {
     let mut branches = Vec::new();
-    let format =
-        "%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(subject)\t%(upstream:short)\t%(symref)";
+    let format = "%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(subject)\t%(upstream:short)\t%(symref)\t%(refname)";
     {
         let raw = git_str(cwd, &["branch", &format!("--format={format}")])?;
         for line in raw.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() < 4 {
+            // A detached HEAD is listed as "(HEAD detached at ...)": no branch.
+            if fields.len() < 4 || !fields.get(6).is_some_and(|r| r.starts_with("refs/heads/")) {
                 continue;
             }
             branches.push(Branch {
@@ -682,10 +710,20 @@ pub fn load_with_preview(
     preview: Option<futures::channel::mpsc::UnboundedSender<Vec<Commit>>>,
 ) -> Result<RepoSnapshot, String> {
     let cwd = &repo.path;
+    let started = std::time::Instant::now();
+    let spawned_before = processes_spawned();
+    let first_rows = std::cell::Cell::new(None::<Duration>);
     let cache = history_path(cwd);
     let opening = preview.is_some();
-    let cached = cache.as_deref().and_then(cached_history);
+    // Only opening shows the cached history; refreshes compare against the
+    // hash of what was last written instead of reading the file again.
+    let cached = if opening {
+        cache.as_deref().and_then(cached_history)
+    } else {
+        None
+    };
     if let (Some(tx), Some(raw)) = (&preview, &cached) {
+        first_rows.set(Some(started.elapsed()));
         let _ = tx.unbounded_send(preview_commits(raw));
     }
 
@@ -693,9 +731,14 @@ pub fn load_with_preview(
         if let Some(tx) = &preview
             && cached.as_deref() != Some(raw)
         {
+            if first_rows.get().is_none() {
+                first_rows.set(Some(started.elapsed()));
+            }
             let _ = tx.unbounded_send(preview_commits(raw));
         }
     };
+    let mut via_detail = String::new();
+    let via;
     let SnapshotData {
         raw,
         status,
@@ -705,10 +748,20 @@ pub fn load_with_preview(
         stashes,
         remotes,
         problems,
-    } = if opening {
-        startup::read(cwd, &publish).or_else(|_| read_cli(cwd, &publish))?
-    } else {
-        read_cli(cwd, &publish)?
+    } = {
+        // In process first (no helper processes, which are slow to start on
+        // Windows); the CLI covers what gix does not.
+        match startup::read(cwd, &publish) {
+            Ok(data) => {
+                via = "gix";
+                data
+            }
+            Err(err) => {
+                via_detail = err.to_string();
+                via = "git (cli)";
+                read_cli(cwd, &publish)?
+            }
+        }
     };
     let local_branches: HashSet<String> = branches
         .iter()
@@ -717,18 +770,42 @@ pub fn load_with_preview(
         .collect();
     let commits = parse_log_records(&raw, &local_branches);
     if let Some(path) = cache {
+        let hash = history_hash(&raw);
         if raw.is_empty() || raw.len() as u64 > MAX_HISTORY_BYTES {
             let _ = std::fs::remove_file(&path);
-        } else if cached.as_ref() != Some(&raw) {
-            let _ = crate::settings::write_atomic(&path, raw.as_bytes());
-        } else if opening && let Ok(file) = std::fs::File::options().write(true).open(&path) {
-            let _ = file.set_modified(std::time::SystemTime::now());
+            forget_written(&path);
+        } else if opening && cached.as_ref() == Some(&raw) {
+            remember_written(&path, hash);
+            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        } else if last_written(&path) != Some(hash)
+            && crate::settings::write_atomic(&path, raw.as_bytes()).is_ok()
+        {
+            remember_written(&path, hash);
         }
         if opening && let Some(dir) = path.parent() {
             // Sweep once per app launch, after publishing the history preview.
             static PRUNE: std::sync::Once = std::sync::Once::new();
             PRUNE.call_once(|| prune_history(dir));
         }
+    }
+    if trace_loads() {
+        let first = first_rows.get().map_or("-".to_string(), |t| {
+            format!("{:.1} ms", t.as_secs_f64() * 1000.0)
+        });
+        let fallback = if via_detail.is_empty() {
+            String::new()
+        } else {
+            format!(" (gix: {via_detail})")
+        };
+        eprintln!(
+            "katana: load {} [{}]: first rows {first}, snapshot {:.1} ms via {via}{fallback}, {} helper processes",
+            cwd.display(),
+            if opening { "open" } else { "refresh" },
+            started.elapsed().as_secs_f64() * 1000.0,
+            processes_spawned() - spawned_before,
+        );
     }
     let head_label = if status.detached {
         match &status.oid {
