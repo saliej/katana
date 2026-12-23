@@ -284,6 +284,7 @@ pub struct Stash {
 
 #[derive(Clone, Debug)]
 pub struct OpEntry {
+    /// The full operation id (shown shortened).
     pub id: String,
     pub description: String,
     /// When it ran, relative ("3 minutes ago").

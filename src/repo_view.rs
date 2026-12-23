@@ -2055,39 +2055,57 @@ impl RepoView {
         self.run_op("Describe", Op::Jj(JjOp::Describe(message)), true, cx);
     }
 
-    /// Ask before putting the repository back as it was after the
-    /// `index`th operation of the log.
-    pub fn request_op_restore(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(op) = self.snapshot.operations.get(index).cloned() else {
+    /// Ask before putting the repository back as it was after operation
+    /// `id` (or a prefix of it).
+    pub fn request_op_restore(&mut self, id: String, cx: &mut Context<Self>) {
+        let ops = &self.snapshot.operations;
+        let Some(index) = ops.iter().position(|op| op.id.starts_with(&id)) else {
             return;
         };
         if index == 0 {
             self.emit_toast("That is the current state already".to_string(), false, cx);
             return;
         }
+        let op = ops[index].clone();
         let tab = cx.entity();
         cx.emit(RepoEvent::Confirm(ConfirmDialog {
             title: "Restore to an earlier operation".to_string(),
             message: format!(
-                "Put the whole repository back as it was after operation {} ({}, {})? Every later change to changes and bookmarks is undone. This is itself an operation, so it can be undone.",
-                op.id, op.description, op.ago
+                "Put the repository back as it was after operation {} ({}, {})? Later changes to changes and bookmarks are undone, files in the working copy go back on disk, and jj's view of remote bookmarks goes back too (fetch again afterwards). It is itself an operation, so it can be undone.",
+                &op.id[..op.id.len().min(12)],
+                op.description,
+                op.ago
             ),
             confirm_label: "Restore".to_string(),
             kind: ConfirmKind::JjOpRestore { tab, id: op.id },
         }));
     }
 
-    /// Ask before undoing the `index`th operation alone.
-    pub fn request_op_revert(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(op) = self.snapshot.operations.get(index).cloned() else {
+    /// Ask before undoing operation `id` (or a prefix of it) alone.
+    pub fn request_op_revert(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(op) = self
+            .snapshot
+            .operations
+            .iter()
+            .find(|op| op.id.starts_with(&id))
+            .cloned()
+        else {
             return;
         };
         let tab = cx.entity();
+        // Reverting a snapshot throws away the edits it recorded.
+        let effect = if op.description.starts_with("snapshot working copy") {
+            "This discards the uncommitted edits that snapshot recorded: those files change back (or are deleted) on disk."
+        } else {
+            "Later operations are kept, but files in the working copy may change, and what depends on this operation may end up conflicted."
+        };
         cx.emit(RepoEvent::Confirm(ConfirmDialog {
             title: "Revert operation".to_string(),
             message: format!(
-                "Undo operation {} ({}, {}) on its own? Later operations are kept; this can be undone too.",
-                op.id, op.description, op.ago
+                "Undo operation {} ({}, {}) on its own? {effect} It can be undone from the operation log.",
+                &op.id[..op.id.len().min(12)],
+                op.description,
+                op.ago
             ),
             confirm_label: "Revert".to_string(),
             kind: ConfirmKind::JjOpRevert { tab, id: op.id },

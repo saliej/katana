@@ -285,7 +285,7 @@ fn load_tags(cwd: &Path) -> Vec<String> {
 fn load_operations(cwd: &Path) -> Vec<OpEntry> {
     // The description last: it may contain tabs.
     let template =
-        r#"id.short() ++ "\t" ++ time.start().ago() ++ "\t" ++ description.first_line() ++ "\n""#;
+        r#"id ++ "\t" ++ time.start().ago() ++ "\t" ++ description.first_line() ++ "\n""#;
     let raw = match jj_read(
         cwd,
         &["op", "log", "--no-graph", "-n", "40", "-T", template],
@@ -547,6 +547,44 @@ pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     Ok(parse_commits(&raw, &working_copy))
 }
 
+/// Conflicted bookmarks and changes (by change id), for spotting the ones
+/// an operation introduced.
+fn conflicted_names(cwd: &Path) -> Vec<String> {
+    let mut names: Vec<String> = jj_read(
+        cwd,
+        &[
+            "bookmark",
+            "list",
+            "--conflicted",
+            "-T",
+            "\"bookmark \" ++ name ++ \"\\n\"",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::to_string)
+    .collect();
+    names.extend(
+        jj_read(
+            cwd,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                "conflicts()",
+                "-T",
+                "\"change \" ++ change_id.short() ++ \"\\n\"",
+            ],
+        )
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string),
+    );
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn validate_remote_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
@@ -676,7 +714,22 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
             } else {
                 "revert"
             };
-            jj_combined(cwd, &["op", verb, id])
+            // jj completes even when this leaves conflicts (a bookmark moved
+            // since, say) and does not mention them: compare before and after.
+            let before = conflicted_names(cwd);
+            let out = jj_combined(cwd, &["op", verb, id])?;
+            let new: Vec<String> = conflicted_names(cwd)
+                .into_iter()
+                .filter(|name| !before.contains(name))
+                .collect();
+            Ok(if new.is_empty() {
+                out
+            } else {
+                format!(
+                    "Done, but this left conflicts in: {}\n{out}",
+                    new.join(", ")
+                )
+            })
         }
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),
     }

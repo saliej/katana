@@ -382,7 +382,7 @@ impl RepoView {
                         .font_family(theme::MONO_FONT)
                         .text_size(px(11.))
                         .text_color(rgb(theme::PURPLE))
-                        .child(op.id.clone()),
+                        .child(op.id.chars().take(12).collect::<String>()),
                 )
                 .child(
                     div()
@@ -402,20 +402,23 @@ impl RepoView {
                         .text_color(rgb(theme::TEXT_DIM))
                         .child(op.ago.clone()),
                 );
+            // By id: a refresh between drawing and clicking can shift rows.
             // The newest operation is the current state: restoring to it
-            // would change nothing, and reverting it is Undo.
-            let revert = ix;
+            // would change nothing.
+            let revert = op.id.clone();
             let row = row.child(
                 ui::pill_button(("op-revert", ix), "Revert", false, false).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _window, cx| this.request_op_revert(revert, cx),
+                    move |this, _: &ClickEvent, _window, cx| {
+                        this.request_op_revert(revert.clone(), cx)
+                    },
                 )),
             );
             let row = if ix > 0 {
-                let restore = ix;
+                let restore = op.id.clone();
                 row.child(
                     ui::pill_button(("op-restore", ix), "Restore to Here", false, false).on_click(
                         cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            this.request_op_restore(restore, cx)
+                            this.request_op_restore(restore.clone(), cx)
                         }),
                     ),
                 )

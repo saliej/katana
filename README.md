@@ -92,9 +92,11 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   **Commit**, **Describe**, **New**, **Squash**, **Undo**.
 - Jujutsu operation log (sidebar **Operation Log**): each operation shows
   when it ran, and offers **Revert** (`jj op revert`: undo that operation
-  alone, keeping later ones) and **Restore to Here** (`jj op restore`: the
-  whole repository as it was after it). Both ask first, and both are new
-  operations, so they can be undone too.
+  alone, keeping later ones; reverting a working-copy snapshot discards the
+  edits it recorded) and **Restore to Here** (`jj op restore`: the whole
+  repository as it was after it, working-copy files and jj's view of remote
+  bookmarks included). Both ask first, say when they left conflicts, and are
+  new operations themselves, so they can be undone too.
 - Commit message composer with multi-line textarea, `Ctrl+Enter` commit and
   an **Amend last commit** toggle (Git).
 - Per-file diff view for the selected change with staged/unstaged indication.

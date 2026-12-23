@@ -426,25 +426,32 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
             ok(json!(rest))
         }
         "op-restore" | "op-revert" => {
-            // jj operation log: `op-restore <index>` / `op-revert <index>`
-            // (0 = newest) ask for confirmation, like the buttons.
+            // jj operation log: `op-restore <id|index>` / `op-revert
+            // <id|index>` (index 0 = newest) ask for confirmation, like the
+            // buttons.
             let Some(view) = active else {
                 return err("no active repository");
             };
-            let Ok(index) = rest.trim().parse::<usize>() else {
-                return err(format!("usage: {cmd} <index>"));
+            let ops = &view.read(cx).snapshot.operations;
+            let rest = rest.trim();
+            let id = match rest.parse::<usize>() {
+                Ok(index) if rest.len() < 6 => ops.get(index).map(|op| op.id.clone()),
+                _ => ops
+                    .iter()
+                    .find(|op| op.id.starts_with(rest))
+                    .map(|op| op.id.clone()),
             };
-            if view.read(cx).snapshot.operations.get(index).is_none() {
-                return err(format!("no operation {index}"));
-            }
+            let Some(id) = id else {
+                return err(format!("no operation {rest}"));
+            };
             view.update(cx, |v, cx| {
                 if cmd == "op-restore" {
-                    v.request_op_restore(index, cx)
+                    v.request_op_restore(id.clone(), cx)
                 } else {
-                    v.request_op_revert(index, cx)
+                    v.request_op_revert(id.clone(), cx)
                 }
             });
-            ok(json!(index))
+            ok(json!(id))
         }
         "sidebar-filter" => {
             let Some(view) = active else {

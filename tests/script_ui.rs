@@ -2514,10 +2514,11 @@ fn scripted_ui_jj_restores_and_reverts_operations() {
     };
     assert!(!ops[0]["ago"].as_str().unwrap().is_empty(), "{ops}");
     assert!(
-        ops.as_array()
+        ops.as_array().unwrap().iter().all(|o| !o["id"]
+            .as_str()
             .unwrap()
-            .iter()
-            .all(|o| o["id"] != "000000000000"),
+            .bytes()
+            .all(|b| b == b'0')),
         "the root operation is not listed: {ops}"
     );
     // Revert the operation that created `keep` alone: `later` stays.
@@ -2542,6 +2543,44 @@ fn scripted_ui_jj_restores_and_reverts_operations() {
     // Restoring to the newest operation (the current state) does nothing.
     send("op-restore 0");
     assert_eq!(send("state")["overlay"]["type"], "none");
+
+    // Reverting a working-copy snapshot says it discards those edits.
+    std::fs::write(repo.join("draft.txt"), "draft\n").unwrap();
+    send("refresh");
+    send("wait");
+    send("section ops");
+    let ops = send("state")["tabs"][0]["operations"].clone();
+    let snapshot = find(&ops, "snapshot working copy").expect("snapshot op");
+    send(&format!("op-revert {snapshot}"));
+    let message = send("state")["overlay"]["message"].to_string();
+    assert!(
+        message.contains("discards the uncommitted edits"),
+        "{message}"
+    );
+    send("dialog-cancel");
+
+    // A revert that leaves a conflict (the bookmark moved since) says so.
+    run_jj(&repo, &["bookmark", "create", "moving", "-r", "@-"]);
+    run_jj(
+        &repo,
+        &[
+            "bookmark",
+            "set",
+            "moving",
+            "-r",
+            "@--",
+            "--allow-backwards",
+        ],
+    );
+    send("refresh");
+    send("wait");
+    let ops = send("state")["tabs"][0]["operations"].clone();
+    let created = find(&ops, "create bookmark moving").expect("create op");
+    send(&format!("op-revert {created}"));
+    send("dialog-confirm");
+    send("wait");
+    let toasts = send("state")["toasts"].to_string();
+    assert!(toasts.contains("left conflicts"), "{toasts}");
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
