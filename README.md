@@ -141,6 +141,12 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   (`jj git fetch` / `jj git push`). Git fetches prune deleted remote branches
   unless `fetch.prune` is false; Pull rebases when `pull.rebase` is set and
   otherwise only fast-forwards.
+- jj Push: a plain `jj git push` skips bookmarks the remote does not have,
+  so when there is one Katana asks which to push (preferring the one on the
+  working-copy change or its parent), pushes it with `--bookmark` (creating
+  and tracking it there), then the tracked bookmarks. Bookmark menus offer
+  **Push '<name>'**, and the commit menu **Push Change**, which pushes the
+  change under a generated `push-<change id>` bookmark (`--change`).
 - **Remotes panel**: list remotes and URLs, add remote, remove remote
   (confirmation), fetch a single remote, prune remote-tracking refs, copy URL.
 - **Credentials**: when git or ssh needs a user name, password, personal

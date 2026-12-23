@@ -420,6 +420,9 @@ pub enum PromptKind {
         tab: Entity<RepoView>,
         branch: String,
     },
+    PushBookmark {
+        tab: Entity<RepoView>,
+    },
     Init {
         vcs: VcsKind,
     },
@@ -1738,6 +1741,8 @@ impl RepoView {
             MenuAction::RequestClearStashes => self.request_clear_stashes(cx),
             MenuAction::ShowOperations => self.set_section(Section::Stashes, cx),
             MenuAction::JjUndo => self.jj_undo(cx),
+            MenuAction::JjPushBookmark(name) => self.jj_push_bookmark(name, cx),
+            MenuAction::JjPushChange(rev) => self.jj_push_change(rev, cx),
         }
         cx.notify();
     }
@@ -2158,7 +2163,15 @@ impl RepoView {
                 }
                 self.run_op("Push", Op::Git(GitOp::Push), false, cx)
             }
-            VcsKind::Jj => self.run_op("Push", Op::Jj(JjOp::GitPush), false, cx),
+            VcsKind::Jj => {
+                // A plain jj push skips bookmarks the remote does not have:
+                // offer to create one.
+                if let Some(name) = self.new_bookmark_to_push() {
+                    self.prompt_push_bookmark(name, cx);
+                    return;
+                }
+                self.run_op("Push", Op::Jj(JjOp::GitPush), false, cx)
+            }
         }
     }
 
@@ -2426,6 +2439,106 @@ impl RepoView {
             input,
             kind: PromptKind::SavePatch { tab, rev },
         }));
+    }
+
+    /// jj: a local bookmark no remote has yet, preferring one on the
+    /// working-copy change or its parent (what was just worked on).
+    fn new_bookmark_to_push(&self) -> Option<String> {
+        let branches = &self.snapshot.branches;
+        let is_new = |name: &str| {
+            let prefix = format!("{name}@");
+            !branches
+                .iter()
+                .any(|b| b.is_remote && b.name.starts_with(&prefix))
+        };
+        let new: Vec<&crate::vcs::Branch> = branches
+            .iter()
+            .filter(|b| !b.is_remote && is_new(&b.name))
+            .collect();
+        if new.is_empty() || self.snapshot.remotes.is_empty() {
+            return None;
+        }
+        let working = self.snapshot.commits.iter().find(|c| c.is_working_copy);
+        let near: Vec<&str> = working
+            .map(|c| {
+                let mut ids = vec![c.id.as_str()];
+                ids.extend(c.parents.iter().map(String::as_str));
+                ids
+            })
+            .unwrap_or_default();
+        let on = |b: &&&crate::vcs::Branch| {
+            !b.target.is_empty() && near.iter().any(|id| id.starts_with(&b.target))
+        };
+        new.iter()
+            .find(on)
+            .or_else(|| new.first())
+            .map(|b| b.name.clone())
+    }
+
+    /// The remote jj pushes to: left to jj (`git.push`, else `origin`) when
+    /// there is an `origin`, else the only or first remote.
+    fn jj_push_remote(&self) -> Option<String> {
+        let remotes = &self.snapshot.remotes;
+        if remotes.iter().any(|r| r.name == "origin") {
+            None
+        } else {
+            remotes.first().map(|r| r.name.clone())
+        }
+    }
+
+    fn prompt_push_bookmark(&mut self, name: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let remote = self
+            .jj_push_remote()
+            .unwrap_or_else(|| "origin".to_string());
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new(name.clone(), false, cx);
+            editor.set_text(name.clone(), cx);
+            editor
+        });
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Push bookmark".to_string(),
+            description: format!(
+                "`{name}` is not on {remote} yet. Push this bookmark (it is created there and tracked), then the tracked ones:"
+            ),
+            confirm_label: "Push".to_string(),
+            input,
+            kind: PromptKind::PushBookmark { tab },
+        }));
+    }
+
+    pub fn jj_push_bookmark(&mut self, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.emit_toast("Enter a bookmark name".to_string(), true, cx);
+            return;
+        }
+        if !self
+            .snapshot
+            .branches
+            .iter()
+            .any(|b| !b.is_remote && b.name == name)
+        {
+            self.emit_toast(format!("There is no bookmark `{name}`"), true, cx);
+            return;
+        }
+        let remote = self.jj_push_remote();
+        self.run_op(
+            "Push",
+            Op::Jj(JjOp::PushBookmark { name, remote }),
+            false,
+            cx,
+        );
+    }
+
+    pub fn jj_push_change(&mut self, rev: String, cx: &mut Context<Self>) {
+        let remote = self.jj_push_remote();
+        self.run_op(
+            "Push change",
+            Op::Jj(JjOp::PushChange { rev, remote }),
+            false,
+            cx,
+        );
     }
 
     fn prompt_push_upstream(&mut self, branch: String, cx: &mut Context<Self>) {

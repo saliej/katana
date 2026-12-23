@@ -545,6 +545,17 @@ pub enum JjOp {
     NewChild(String),
     GitFetch,
     GitPush,
+    /// Push one bookmark, creating (and tracking) it on the remote if it is
+    /// new, then the tracked bookmarks as a plain push would.
+    PushBookmark {
+        name: String,
+        remote: Option<String>,
+    },
+    /// Push a change under a generated `push-<change id>` bookmark.
+    PushChange {
+        rev: String,
+        remote: Option<String>,
+    },
 }
 
 /// A repository operation. Shared operations are implemented by both

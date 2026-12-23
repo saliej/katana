@@ -661,6 +661,30 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
         }
         JjOp::GitFetch => jj_combined(cwd, &["git", "fetch"]),
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),
+        JjOp::PushBookmark { name, remote } => {
+            validate_ref_name(name)?;
+            let mut args = vec!["git", "push", "--bookmark", name.trim()];
+            let mut tracked = vec!["git", "push"];
+            if let Some(remote) = remote {
+                validate_remote_name(remote)?;
+                args.extend(["--remote", remote.trim()]);
+                tracked.extend(["--remote", remote.trim()]);
+            }
+            // `--bookmark` cannot be combined with `--tracked`: push the
+            // bookmark, then everything tracked (it is tracked by now).
+            let first = jj_combined(cwd, &args)?;
+            let rest = jj_combined(cwd, &tracked)?;
+            Ok(format!("{first}\n{rest}").trim().to_string())
+        }
+        JjOp::PushChange { rev, remote } => {
+            validate_rev(rev)?;
+            let mut args = vec!["git", "push", "--change", rev.trim()];
+            if let Some(remote) = remote {
+                validate_remote_name(remote)?;
+                args.extend(["--remote", remote.trim()]);
+            }
+            jj_combined(cwd, &args)
+        }
     }
 }
 

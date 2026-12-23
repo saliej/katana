@@ -2437,3 +2437,151 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+fn jj_available() -> bool {
+    Command::new("jj")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Run jj in `dir` with an isolated config and a fixed identity.
+fn run_jj(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("jj")
+        .current_dir(dir)
+        .args(args)
+        .env("JJ_CONFIG", empty_config_path())
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .output()
+        .expect("run jj");
+    assert!(
+        out.status.success(),
+        "jj {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn remote_branches(bare: &Path) -> Vec<String> {
+    let out = git_cmd(
+        bare,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .output()
+    .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn scripted_ui_jj_push_creates_new_bookmarks_and_changes() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let bare = temp_dir("jj-push-remote");
+    run_git(&bare, &["init", "-q", "--bare"]);
+    let repo = temp_dir("jj-push");
+    run_jj(&repo, &["git", "init"]);
+    run_jj(
+        &repo,
+        &[
+            "git",
+            "remote",
+            "add",
+            "origin",
+            &bare.path().display().to_string(),
+        ],
+    );
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "First"]);
+    run_jj(&repo, &["bookmark", "create", "feat", "-r", "@-"]);
+
+    let mut child = katana_cmd()
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    send("wait");
+    // Push: `feat` is new, so Katana asks instead of pushing nothing.
+    send("push");
+    let overlay = send("state")["overlay"].clone();
+    assert_eq!(overlay["title"], "Push bookmark", "{overlay}");
+    assert_eq!(overlay["value"], "feat");
+    send("dialog-submit");
+    send("wait");
+    assert_eq!(
+        remote_branches(&bare),
+        ["feat"],
+        "{}",
+        send("state")["toasts"]
+    );
+    let state = send("state");
+    assert!(
+        state["tabs"][0]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "feat@origin"),
+        "tracked after the push: {}",
+        state["tabs"][0]["branches"]
+    );
+
+    // Now tracked: a plain push moves it without asking.
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Second"]);
+    run_jj(&repo, &["bookmark", "set", "feat", "-r", "@-"]);
+    send("refresh");
+    send("wait");
+    send("push");
+    assert_eq!(send("state")["overlay"]["type"], "none");
+    send("wait");
+    let feat = git_cmd(&bare, &["log", "-1", "--format=%s", "feat"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&feat.stdout).trim(), "Second");
+
+    // Push Change from the commit menu: a generated push- bookmark.
+    std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Third"]);
+    send("refresh");
+    send("wait");
+    let state = send("state");
+    let third = state["tabs"][0]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["summary"] == "Third")
+        .expect("Third")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(&format!("context-menu {third}"));
+    send("menu-run Push Change (New push- Bookmark)");
+    send("wait");
+    let branches = remote_branches(&bare);
+    assert!(
+        branches.iter().any(|b| b.starts_with("push-")),
+        "{branches:?} {}",
+        send("state")["toasts"]
+    );
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}
