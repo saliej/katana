@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod add_remote;
 mod app;
 mod app_render;
@@ -48,6 +50,19 @@ fn main() {
     // Started by git or ssh to ask for a credential (see askpass.rs).
     if let Some(prompt) = askpass::client_prompt() {
         std::process::exit(askpass::run_client(&prompt));
+    }
+
+    // CLI modes can reuse the caller's console without opening a new one.
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("-h" | "--help" | "-V" | "--version" | "-s" | "--script" | "--control")
+        )
+    }) {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: The parent sentinel is valid even when there is no console to attach to.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
 
     let mut paths: Vec<PathBuf> = Vec::new();
