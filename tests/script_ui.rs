@@ -2540,6 +2540,88 @@ fn scripted_ui_jj_describes_any_change() {
         &["log", "--no-graph", "-r", &old_change, "-T", "description"],
     );
     assert_eq!(body.trim_end(), "New summary\n\nNew body");
+
+    let open_describe = |send: &mut dyn FnMut(&str) -> Value, id: &str| {
+        send(&format!("context-menu {id}"));
+        send("menu-run Describe...");
+        let started = Instant::now();
+        while send("state")["overlay"]["type"] != "describe" {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "no describe dialog"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // The working copy, edited after the dialog opened: jj snapshots a new
+    // commit, but describing by change id keeps one, non-divergent change.
+    let working = send("state")["tabs"][0]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["is_working_copy"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    open_describe(&mut send, &working);
+    std::fs::write(repo.join("late.txt"), "edited while describing\n").unwrap();
+    // Starting with `-`: text, not an option.
+    send("dialog-submit - bullet first\\n\\nbody");
+    send("wait");
+    let log = run_jj(
+        &repo,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            "all()",
+            "-T",
+            r#"if(divergent, "DIVERGENT ", "") ++ description.first_line() ++ "\n""#,
+        ],
+    );
+    assert!(!log.contains("DIVERGENT"), "{log}");
+    assert!(log.contains("- bullet first"), "{log}");
+    let files = run_jj(&repo, &["file", "list", "-r", "@"]);
+    assert!(
+        files.contains("late.txt"),
+        "the edit stays in the described change: {files}"
+    );
+
+    // Saving it unchanged does nothing.
+    let before = run_jj(&repo, &["op", "log", "--no-graph", "-T", "id ++ \"\\n\""])
+        .lines()
+        .count();
+    send("refresh");
+    send("wait");
+    let state = send("state");
+    let renamed = find(&state, "New summary").unwrap();
+    open_describe(&mut send, renamed["id"].as_str().unwrap());
+    send("dialog-submit");
+    send("wait");
+    let after = run_jj(&repo, &["op", "log", "--no-graph", "-T", "id ++ \"\\n\""])
+        .lines()
+        .count();
+    // A refresh may snapshot the working copy, but nothing is described.
+    let described = run_jj(
+        &repo,
+        &[
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "3",
+            "-T",
+            "description ++ \"\\n\"",
+        ],
+    );
+    assert!(
+        !described
+            .lines()
+            .take(after - before)
+            .any(|l| l.contains("describe")),
+        "{described}"
+    );
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }

@@ -73,7 +73,9 @@ pub struct FileHistoryDialog {
 pub struct DescribeDialog {
     pub tab: Entity<RepoView>,
     pub rev: String,
+    pub commit: String,
     pub label: String,
+    pub original: String,
     pub input: Entity<Editor>,
 }
 
@@ -749,9 +751,15 @@ impl KatanaApp {
             RepoEvent::Describe {
                 tab,
                 rev,
+                commit,
                 label,
+                original,
                 message,
             } => {
+                // Moved on while it loaded (another tab or dialog): drop it.
+                if app.overlay.is_some() || app.active_view().as_ref() != Some(tab) {
+                    return;
+                }
                 let input = cx.new(|cx| {
                     let mut editor = Editor::new("(no description)", true, cx);
                     editor.set_text(message.clone(), cx);
@@ -762,7 +770,9 @@ impl KatanaApp {
                 app.overlay = Some(Overlay::Describe(DescribeDialog {
                     tab: tab.clone(),
                     rev: rev.clone(),
+                    commit: commit.clone(),
                     label: label.clone(),
+                    original: original.clone(),
                     input,
                 }));
                 cx.notify();
@@ -1274,12 +1284,23 @@ impl KatanaApp {
             return;
         };
         let message = dialog.input.read(cx).text().to_string();
-        if let Some(view) = self.active_view() {
-            self.pending_focus = Some(view.read(cx).focus_handle());
+        let started = dialog.tab.update(cx, |view, cx| {
+            view.describe_change(
+                dialog.rev.clone(),
+                dialog.commit.clone(),
+                dialog.original.clone(),
+                message,
+                cx,
+            )
+        });
+        if started {
+            if let Some(view) = self.active_view() {
+                self.pending_focus = Some(view.read(cx).focus_handle());
+            }
+        } else {
+            // Another operation is running: keep the text.
+            self.overlay = Some(Overlay::Describe(dialog));
         }
-        dialog
-            .tab
-            .update(cx, |view, cx| view.describe_change(dialog.rev, message, cx));
         cx.notify();
     }
 
