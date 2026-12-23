@@ -107,7 +107,9 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   double-clicking a local branch checks it out. Clicking a stash shows its
   changes (file list and diff) with Apply / Pop / Drop.
 - Right-click menus: branches (Checkout, Merge into and Rebase the current
-  branch, New Branch from here, Delete, Copy name), remotes (Fetch, Prune,
+  branch, New Branch from here, Rename, Set / Change / Unset Upstream,
+  Delete, Copy name; remote branches also Delete from Remote, which runs
+  `git push <remote> :refs/heads/<branch>` after asking), remotes (Fetch, Prune,
   Copy URL, Manage Remotes, Remove), tags (Checkout, Delete, Copy name),
   stashes (Apply, Pop, Drop), and the section headers (New Branch, Add
   Remote, Stash Changes, Clear All Stashes). Destructive items confirm.

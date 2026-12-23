@@ -1687,6 +1687,7 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                 "operations": operations,
                 "remotes": remotes,
                 "in_progress": view.snapshot.in_progress.map(|kind| kind.name()),
+                "upstreams": view.snapshot.upstreams,
                 "settings_page": settings_page,
                 "remote_tests": remote_tests,
             });

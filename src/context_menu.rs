@@ -41,6 +41,13 @@ pub enum MenuAction {
     },
     // Sidebar items.
     NewBranch,
+    /// Git: ask for a new name.
+    RenameBranch(String),
+    /// Git: ask which remote branch to track.
+    SetUpstream(String),
+    UnsetUpstream(String),
+    /// Git: ask before deleting a remote branch (`origin/x`) on its remote.
+    RequestDeleteRemoteBranch(String),
     FetchRemote(String),
     PruneRemote(String),
     RequestRemoveRemote(String),
@@ -144,6 +151,8 @@ pub struct SidebarMenuContext<'a> {
     pub current_branch: Option<&'a str>,
     pub remote_url: Option<&'a str>,
     pub has_stashes: bool,
+    /// Git: the upstream of the menu's local branch, if it has one.
+    pub upstream: Option<&'a str>,
 }
 
 /// The right-click menu of a sidebar row; empty when it has none.
@@ -224,6 +233,22 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                     format!("New Branch from '{name}'..."),
                     MenuAction::NewBranchAt(name.clone()),
                 ),
+                MenuEntry::item("Rename...", MenuAction::RenameBranch(name.clone())),
+                MenuEntry::item(
+                    match ctx.upstream {
+                        Some(upstream) => format!("Change Upstream (now '{upstream}')..."),
+                        None => "Set Upstream...".to_string(),
+                    },
+                    MenuAction::SetUpstream(name.clone()),
+                ),
+            ]);
+            if ctx.upstream.is_some() {
+                entries.push(MenuEntry::item(
+                    "Unset Upstream",
+                    MenuAction::UnsetUpstream(name.clone()),
+                ));
+            }
+            entries.extend([
                 MenuEntry::item("Delete...", MenuAction::RequestDeleteBranch(name.clone())),
                 MenuEntry::Separator,
                 copy("Copy Branch Name", "branch name", name),
@@ -238,6 +263,11 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             ];
             entries.extend(merge_and_rebase(name));
             entries.extend([
+                MenuEntry::Separator,
+                MenuEntry::item(
+                    "Delete from Remote...",
+                    MenuAction::RequestDeleteRemoteBranch(name.clone()),
+                ),
                 MenuEntry::Separator,
                 copy("Copy Branch Name", "branch name", name),
             ]);
@@ -736,6 +766,7 @@ mod tests {
             current_branch: Some("main"),
             remote_url: Some("https://example.invalid/r.git"),
             has_stashes: true,
+            upstream: None,
         };
         let branch = SidebarItem::LocalBranch {
             name: "feature/x".to_string(),
@@ -770,6 +801,7 @@ mod tests {
             current_branch: None,
             remote_url: None,
             has_stashes: false,
+            upstream: None,
         };
         let ops = sidebar_menu(&SidebarItem::Operations, &jj);
         assert_eq!(

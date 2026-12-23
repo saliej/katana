@@ -24,6 +24,7 @@ pub(super) fn read(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData> 
         );
         Ok((raw, branches, tags, status))
     })?;
+    let upstreams = upstreams(&repo, &branches);
     Ok(SnapshotData {
         raw,
         status,
@@ -33,7 +34,24 @@ pub(super) fn read(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData> 
         remotes: remotes(&repo)?,
         stashes: stashes(&repo)?,
         problems: Vec::new(),
+        upstreams,
     })
+}
+
+/// Each local branch's upstream (as `git branch --format=%(upstream:short)`
+/// gives it: `origin/main`, or the branch name for a local upstream).
+fn upstreams(repo: &Repository, branches: &[Branch]) -> HashMap<String, String> {
+    branches
+        .iter()
+        .filter(|b| !b.is_remote)
+        .filter_map(|b| {
+            let full = gix::refs::FullName::try_from(format!("refs/heads/{}", b.name)).ok()?;
+            let upstream = repo
+                .branch_remote_tracking_ref_name(full.as_ref(), Direction::Fetch)?
+                .ok()?;
+            Some((b.name.clone(), upstream.shorten().to_string()))
+        })
+        .collect()
 }
 
 fn history(
@@ -663,6 +681,12 @@ mod tests {
         );
         assert_eq!(native.status.branch, cli.status.branch);
         assert_eq!(native.tags, cli.tags, "{}: tags", dir.display());
+        assert_eq!(
+            native.upstreams,
+            cli.upstreams,
+            "{}: upstreams",
+            dir.display()
+        );
         let names = |b: &[Branch]| {
             b.iter()
                 .map(|b| (b.name.clone(), b.is_current, b.is_remote))

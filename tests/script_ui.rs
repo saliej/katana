@@ -2437,3 +2437,100 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+#[test]
+fn scripted_ui_git_renames_branches_sets_upstreams_and_deletes_remote_branches() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = make_git_repo("git-branches");
+    let bare = temp_dir("git-branches-remote");
+    run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &bare.path().display().to_string(),
+        ],
+    );
+    run_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    run_git(&repo, &["branch", "feature"]);
+    run_git(&repo, &["push", "-q", "origin", "feature:old-remote"]);
+    run_git(&repo, &["fetch", "-q"]);
+
+    let mut child = katana_cmd()
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    send("wait");
+    assert_eq!(send("state")["tabs"][0]["upstreams"]["main"], "origin/main");
+
+    // Rename; a name in use keeps the dialog.
+    send("sidebar-menu branch:feature");
+    send("menu-run Rename...");
+    send("dialog-submit main");
+    assert_eq!(send("state")["overlay"]["title"], "Rename 'feature'");
+    send("dialog-submit topic");
+    send("wait");
+    let branches = send("state")["tabs"][0]["branches"].to_string();
+    assert!(
+        branches.contains("\"topic\"") && !branches.contains("\"feature\""),
+        "{branches}"
+    );
+
+    // Set Upstream: a missing remote branch keeps the dialog; an existing
+    // one is tracked.
+    send("sidebar-menu branch:topic");
+    send("menu-run Set Upstream...");
+    assert_eq!(send("state")["overlay"]["value"], "origin/topic");
+    send("dialog-submit origin/topic");
+    assert_eq!(send("state")["overlay"]["title"], "Upstream of 'topic'");
+    send("dialog-submit origin/old-remote");
+    send("wait");
+    assert_eq!(
+        send("state")["tabs"][0]["upstreams"]["topic"],
+        "origin/old-remote"
+    );
+    // The menu now offers changing and unsetting it.
+    let menu = send("sidebar-menu branch:topic").to_string();
+    assert!(
+        menu.contains("Change Upstream (now 'origin/old-remote')"),
+        "{menu}"
+    );
+    send("menu-run Unset Upstream");
+    send("wait");
+    assert_eq!(send("state")["tabs"][0]["upstreams"]["topic"], Value::Null);
+
+    // Delete from Remote.
+    send("sidebar-click remote:origin");
+    send("sidebar-menu rbranch:origin:old-remote");
+    send("menu-run Delete from Remote...");
+    assert_eq!(send("state")["overlay"]["title"], "Delete remote branch");
+    send("dialog-confirm");
+    send("wait");
+    let out = git_cmd(
+        &bare,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "main");
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}
