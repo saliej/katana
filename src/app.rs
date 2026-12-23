@@ -69,6 +69,16 @@ pub struct FileHistoryDialog {
 }
 
 #[derive(Clone)]
+pub struct AddRemoteDialog {
+    pub tab: Entity<RepoView>,
+    pub name_input: Entity<Editor>,
+    pub url_input: Entity<Editor>,
+    /// Used when the name is left empty.
+    pub default_name: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct CloneDialog {
     pub url_input: Entity<Editor>,
     pub dest_input: Entity<Editor>,
@@ -83,6 +93,7 @@ pub enum Overlay {
     Prompt(PromptDialog),
     Confirm(ConfirmDialog),
     Clone(CloneDialog),
+    AddRemote(AddRemoteDialog),
     Blame(BlameDialog),
     FileHistory(FileHistoryDialog),
     CommandLog,
@@ -723,6 +734,7 @@ impl KatanaApp {
                 app.overlay = Some(Overlay::Confirm(dialog.clone()));
                 cx.notify();
             }
+            RepoEvent::AddRemote(tab) => app.open_add_remote_dialog(tab.clone(), cx),
             RepoEvent::Prompt(dialog) => {
                 app.invalidate_overlay_request();
                 app.pending_focus = Some(dialog.input.read(cx).focus_handle.clone());
@@ -1021,16 +1033,6 @@ impl KatanaApp {
                     tab.update(cx, |view, cx| view.create_tag(value, rev, cx));
                 }
             }
-            PromptKind::AddRemote { tab } => {
-                let mut parts = value.split_whitespace();
-                let name = parts.next().unwrap_or("").to_string();
-                let url = parts.collect::<Vec<_>>().join(" ");
-                if name.is_empty() || url.is_empty() {
-                    self.push_toast("Usage: <name> <url>".to_string(), true, cx);
-                } else {
-                    tab.update(cx, |view, cx| view.add_remote(name, url, cx));
-                }
-            }
             PromptKind::SavePatch { tab, rev } => {
                 let (repo, commit) = {
                     let view = tab.read(cx);
@@ -1197,6 +1199,73 @@ impl KatanaApp {
     // ------------------------------------------------------------------
     // Clone / init / blame / file history / command log
     // ------------------------------------------------------------------
+
+    fn open_add_remote_dialog(&mut self, tab: Entity<RepoView>, cx: &mut Context<Self>) {
+        let existing: Vec<String> = tab
+            .read(cx)
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let existing: Vec<&str> = existing.iter().map(String::as_str).collect();
+        let default_name = crate::add_remote::default_name(&existing);
+        let name_input = cx.new(|cx| {
+            let mut editor = Editor::new(default_name.clone(), false, cx);
+            editor.set_text(default_name.clone(), cx);
+            editor
+        });
+        let url_input = cx.new(|cx| Editor::new("https://github.com/owner/repo.git", false, cx));
+        self.invalidate_overlay_request();
+        // Usually only the URL needs typing (or pasting).
+        self.pending_focus = Some(url_input.read(cx).focus_handle.clone());
+        self.overlay = Some(Overlay::AddRemote(AddRemoteDialog {
+            tab,
+            name_input,
+            url_input,
+            default_name,
+            error: None,
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_add_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(Overlay::AddRemote(dialog)) = self.overlay.clone() else {
+            return;
+        };
+        let existing: Vec<String> = dialog
+            .tab
+            .read(cx)
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let existing: Vec<&str> = existing.iter().map(String::as_str).collect();
+        let parsed = crate::add_remote::parse(
+            dialog.name_input.read(cx).text(),
+            dialog.url_input.read(cx).text(),
+            &dialog.default_name,
+            &existing,
+        );
+        match parsed {
+            Ok((name, url)) => {
+                self.overlay = None;
+                if let Some(view) = self.active_view() {
+                    self.pending_focus = Some(view.read(cx).focus_handle());
+                }
+                dialog
+                    .tab
+                    .update(cx, |view, cx| view.add_remote(name, url, cx));
+            }
+            Err(err) => {
+                if let Some(Overlay::AddRemote(open)) = &mut self.overlay {
+                    open.error = Some(err);
+                }
+            }
+        }
+        cx.notify();
+    }
 
     pub(crate) fn open_clone_dialog(&mut self, cx: &mut Context<Self>) {
         let url_input = cx.new(|cx| Editor::new("Repository URL", false, cx));
@@ -2020,6 +2089,23 @@ impl KatanaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Tab moves between the fields of two-field dialogs.
+        let fields = match &self.overlay {
+            Some(Overlay::AddRemote(d)) => Some((d.name_input.clone(), d.url_input.clone())),
+            Some(Overlay::Clone(d)) => Some((d.url_input.clone(), d.dest_input.clone())),
+            _ => None,
+        };
+        if let Some((first, second)) = fields {
+            let first_focus = first.read(cx).focus_handle.clone();
+            let next = if first_focus.is_focused(_window) {
+                second.read(cx).focus_handle.clone()
+            } else {
+                first_focus
+            };
+            self.pending_focus = Some(next);
+            cx.notify();
+            return;
+        }
         if !matches!(self.overlay, Some(Overlay::Palette)) {
             cx.propagate();
             return;
@@ -2458,6 +2544,7 @@ impl KatanaApp {
             Some(Overlay::Prompt(_)) => self.submit_prompt(cx),
             Some(Overlay::Confirm(_)) => self.accept_confirm(cx),
             Some(Overlay::Clone(_)) => self.submit_clone(cx),
+            Some(Overlay::AddRemote(_)) => self.submit_add_remote(cx),
             Some(Overlay::Help)
             | Some(Overlay::Blame(_))
             | Some(Overlay::FileHistory(_))
@@ -2508,10 +2595,10 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::StashPush { tab }
             | PromptKind::BranchAt { tab, .. }
             | PromptKind::NewTag { tab, .. }
-            | PromptKind::SavePatch { tab, .. }
-            | PromptKind::AddRemote { tab } => tab == view,
+            | PromptKind::SavePatch { tab, .. } => tab == view,
             PromptKind::Init { .. } => false,
         },
+        Overlay::AddRemote(dialog) => &dialog.tab == view,
         Overlay::Confirm(dialog) => match &dialog.kind {
             ConfirmKind::DiscardFile { tab, .. }
             | ConfirmKind::RestoreJjFile { tab, .. }

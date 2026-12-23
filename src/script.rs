@@ -1351,6 +1351,20 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                     app.submit_prompt(cx);
                 }
                 Some(Overlay::Confirm(_)) => app.accept_confirm(cx),
+                Some(Overlay::AddRemote(dialog)) => {
+                    // `dialog-submit [url]` or `dialog-submit <name> <url>`;
+                    // `dialog-submit` alone submits the fields as they are.
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if let [name, url] = parts.as_slice() {
+                        let (name, url) = (unescape(name), unescape(url));
+                        dialog.name_input.update(cx, |ed, cx| ed.set_text(name, cx));
+                        dialog.url_input.update(cx, |ed, cx| ed.set_text(url, cx));
+                    } else if !rest.is_empty() {
+                        let url = unescape(rest);
+                        dialog.url_input.update(cx, |ed, cx| ed.set_text(url, cx));
+                    }
+                    app.submit_add_remote(cx);
+                }
                 Some(Overlay::Clone(dialog)) => {
                     if !rest.is_empty() {
                         let mut parts = rest.splitn(2, char::is_whitespace);
@@ -1723,6 +1737,12 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
             "confirm_label": dialog.confirm_label,
         }),
         Some(Overlay::Help) => json!({ "type": "help" }),
+        Some(Overlay::AddRemote(dialog)) => json!({
+            "type": "add_remote",
+            "name": dialog.name_input.read(cx).text(),
+            "url": dialog.url_input.read(cx).text(),
+            "error": dialog.error,
+        }),
         Some(Overlay::Clone(dialog)) => json!({
             "type": "clone",
             "url": dialog.url_input.read(cx).text(),

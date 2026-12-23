@@ -366,6 +366,7 @@ impl KatanaApp {
                 window,
                 cx,
             ),
+            Overlay::AddRemote(dialog) => self.render_add_remote_overlay(dialog, window, cx),
             Overlay::Clone(dialog) => self.render_clone_overlay(
                 dialog.url_input,
                 dialog.dest_input,
@@ -1217,6 +1218,85 @@ impl KatanaApp {
 }
 
 impl KatanaApp {
+    fn render_add_remote_overlay(
+        &mut self,
+        dialog: crate::app::AddRemoteDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = |text: &'static str| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(text)
+        };
+        let mut panel = div()
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(rgb(theme::BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_STRONG))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Add Remote"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(
+                        "Paste the repository's URL; the name is how Katana and git refer to it.",
+                    ),
+            )
+            .child(label("Name"))
+            .child(ui::input_view(dialog.name_input, window, cx, None, px(34.)))
+            .child(label("URL"))
+            .child(ui::input_view(dialog.url_input, window, cx, None, px(34.)));
+        if let Some(err) = dialog.error {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::RED))
+                    .child(err),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    ui::pill_button("add-remote-cancel", "Cancel", false, false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.overlay = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    ui::icon_pill_button(
+                        "add-remote-submit",
+                        ui::Icon::Remote,
+                        "Add Remote",
+                        true,
+                        false,
+                    )
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_add_remote(cx)),
+                    ),
+                ),
+        );
+        modal_backdrop(panel.into_any_element())
+    }
+
     fn render_clone_overlay(
         &mut self,
         url_input: Entity<ui::Editor>,

@@ -2298,3 +2298,57 @@ fn scripted_ui_asks_for_https_credentials() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+#[test]
+fn scripted_ui_add_remote_dialog_takes_a_bare_url() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = make_git_repo("add-remote");
+    let mut child = katana_cmd()
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    let url = "https://github.com/saliej/katana.git";
+    send("wait");
+    // As in the app: right-click the Remotes section, Add Remote...
+    send("sidebar-menu section:remotes");
+    send("menu-run Add Remote...");
+    let overlay = send("state")["overlay"].clone();
+    assert_eq!(overlay["type"], "add_remote", "{overlay}");
+    assert_eq!(overlay["name"], "origin");
+    // Only the URL: named origin.
+    send(&format!("dialog-submit {url}"));
+    send("wait");
+    let state = send("state");
+    assert_eq!(state["overlay"]["type"], "none");
+    assert_eq!(state["tabs"][0]["remotes"][0]["name"], "origin");
+    assert_eq!(state["tabs"][0]["remotes"][0]["fetch_url"], url);
+
+    // The next suggestion avoids the taken name; a duplicate is refused in
+    // the dialog, which stays open.
+    send("sidebar-menu section:remotes");
+    send("menu-run Add Remote...");
+    assert_eq!(send("state")["overlay"]["name"], "upstream");
+    send(&format!("dialog-submit origin {url}"));
+    let overlay = send("state")["overlay"].clone();
+    assert_eq!(overlay["type"], "add_remote");
+    assert_eq!(overlay["error"], "A remote named `origin` already exists");
+    send("dialog-cancel");
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}

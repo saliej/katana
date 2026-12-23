@@ -400,7 +400,6 @@ pub enum PromptKind {
     BranchAt { tab: Entity<RepoView>, rev: String },
     NewTag { tab: Entity<RepoView>, rev: String },
     SavePatch { tab: Entity<RepoView>, rev: String },
-    AddRemote { tab: Entity<RepoView> },
     Init { vcs: VcsKind },
 }
 
@@ -414,9 +413,14 @@ pub struct PromptDialog {
 }
 
 pub enum RepoEvent {
-    Toast { message: String, is_error: bool },
+    Toast {
+        message: String,
+        is_error: bool,
+    },
     Confirm(ConfirmDialog),
     Prompt(PromptDialog),
+    /// Open the Add Remote dialog for this tab.
+    AddRemote(Entity<RepoView>),
 }
 
 impl EventEmitter<RepoEvent> for RepoView {}
@@ -2296,16 +2300,7 @@ impl RepoView {
     }
 
     pub fn prompt_add_remote(&mut self, cx: &mut Context<Self>) {
-        let tab = cx.entity();
-        let input = cx.new(|cx| Editor::new("name url", false, cx));
-        cx.emit(RepoEvent::Prompt(PromptDialog {
-            title: "Add remote".to_string(),
-            description: "Enter a remote name and URL, e.g. `origin https://example.com/repo.git`."
-                .to_string(),
-            confirm_label: "Add remote".to_string(),
-            input,
-            kind: PromptKind::AddRemote { tab },
-        }));
+        cx.emit(RepoEvent::AddRemote(cx.entity()));
     }
 
     pub fn request_delete_tag(&mut self, name: String, cx: &mut Context<Self>) {

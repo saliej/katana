@@ -1,3 +1,4 @@
+mod add_remote;
 mod app;
 mod app_render;
 mod askpass;
