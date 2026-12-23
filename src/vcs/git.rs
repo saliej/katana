@@ -1551,8 +1551,40 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
         GitOp::DeleteRemoteBranch { remote, branch } => {
             validate_remote_name(remote)?;
             validate_ref_name(branch)?;
-            let refspec = format!(":refs/heads/{}", branch.trim());
-            git_combined(cwd, &["push", remote.trim(), &refspec])
+            let (remote, branch) = (remote.trim(), branch.trim());
+            let refspec = format!(":refs/heads/{branch}");
+            // Already gone there (servers say so as an error, local remotes
+            // as a warning): drop the stale local copy instead.
+            let already_gone = |text: &str| {
+                text.contains("remote ref does not exist") || text.contains("non-existent ref")
+            };
+            let out = match git_combined(cwd, &["push", remote, &refspec]) {
+                Ok(out) if !already_gone(&out) => out,
+                Ok(_) => {
+                    let tracking = format!("refs/remotes/{remote}/{branch}");
+                    let _ = git_str(cwd, &["update-ref", "-d", &tracking]);
+                    return Ok(format!(
+                        "`{branch}` was already gone on {remote}; removed the stale local copy"
+                    ));
+                }
+                Err(err) if already_gone(&err) => {
+                    let tracking = format!("refs/remotes/{remote}/{branch}");
+                    git_str(cwd, &["update-ref", "-d", &tracking])?;
+                    return Ok(format!(
+                        "`{branch}` was already gone on {remote}; removed the stale local copy"
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            // The remote's HEAD may have pointed at it (its default branch):
+            // a dangling symref would confuse later loads.
+            let head = format!("refs/remotes/{remote}/HEAD");
+            if git_str(cwd, &["symbolic-ref", "-q", &head])
+                .is_ok_and(|target| target.trim() == format!("refs/remotes/{remote}/{branch}"))
+            {
+                let _ = git_str(cwd, &["remote", "set-head", remote, "-d"]);
+            }
+            Ok(out)
         }
         GitOp::PushSetUpstream {
             remote,

@@ -2486,6 +2486,9 @@ fn scripted_ui_git_renames_branches_sets_upstreams_and_deletes_remote_branches()
     send("menu-run Rename...");
     send("dialog-submit main");
     assert_eq!(send("state")["overlay"]["title"], "Rename 'feature'");
+    // A name that reads as a remote branch would make refs ambiguous.
+    send("dialog-submit origin/main");
+    assert_eq!(send("state")["overlay"]["title"], "Rename 'feature'");
     send("dialog-submit topic");
     send("wait");
     let branches = send("state")["tabs"][0]["branches"].to_string();
@@ -2531,6 +2534,29 @@ fn scripted_ui_git_renames_branches_sets_upstreams_and_deletes_remote_branches()
     .output()
     .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "main");
+
+    // Already deleted on the remote (by someone else): the stale local
+    // copy is pruned instead of an error.
+    run_git(&repo, &["push", "-q", "origin", "main:doomed"]);
+    run_git(&repo, &["fetch", "-q"]);
+    run_git(&bare, &["branch", "-D", "doomed"]);
+    send("refresh");
+    send("wait");
+    send("sidebar-menu rbranch:origin:doomed");
+    send("menu-run Delete from Remote...");
+    send("dialog-confirm");
+    send("wait");
+    let state = send("state");
+    assert!(
+        state["toasts"].to_string().contains("already gone"),
+        "{}",
+        state["toasts"]
+    );
+    assert!(
+        !state["tabs"][0]["branches"]
+            .to_string()
+            .contains("origin/doomed")
+    );
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }

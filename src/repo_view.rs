@@ -2569,6 +2569,30 @@ impl RepoView {
             self.emit_toast(format!("A branch `{new}` already exists"), true, cx);
             return false;
         }
+        // Names that read as a remote branch or match a tag make refs
+        // ambiguous (git then prefixes heads/ and remotes/ everywhere).
+        let remote_like = self
+            .snapshot
+            .remotes
+            .iter()
+            .any(|r| new.starts_with(&format!("{}/", r.name)));
+        if remote_like
+            || self
+                .snapshot
+                .branches
+                .iter()
+                .any(|b| b.is_remote && b.name == new)
+            || self.snapshot.tags.contains(&new)
+        {
+            self.emit_toast(
+                format!(
+                    "`{new}` would be ambiguous with a remote branch or tag: pick another name"
+                ),
+                true,
+                cx,
+            );
+            return false;
+        }
         if let Err(err) = vcs::validate_ref_name(&new) {
             self.emit_toast(err, true, cx);
             return false;
