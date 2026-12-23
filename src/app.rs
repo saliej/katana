@@ -74,6 +74,8 @@ pub struct PushDialog {
     pub tab: Entity<RepoView>,
     pub branch: String,
     pub target: Entity<Editor>,
+    /// (target, remote-tracking commit) captured when it opened.
+    pub lease: Option<(String, String)>,
     pub force: bool,
     pub tags: bool,
     pub set_upstream: bool,
@@ -761,6 +763,7 @@ impl KatanaApp {
                 branch,
                 target,
                 set_upstream,
+                lease,
             } => {
                 let input = cx.new(|cx| {
                     let mut editor = Editor::new("remote/branch", false, cx);
@@ -773,6 +776,7 @@ impl KatanaApp {
                     tab: tab.clone(),
                     branch: branch.clone(),
                     target: input,
+                    lease: lease.clone(),
                     force: false,
                     tags: false,
                     set_upstream: *set_upstream,
@@ -1207,24 +1211,8 @@ impl KatanaApp {
             ConfirmKind::DeleteTag { tab, name } => {
                 tab.update(cx, |view, cx| view.delete_tag(name, cx));
             }
-            ConfirmKind::ForcePush {
-                tab,
-                remote,
-                local,
-                remote_branch,
-                tags,
-                set_upstream,
-            } => {
-                tab.update(cx, |view, cx| {
-                    view.push_with_options(
-                        local,
-                        &format!("{remote}/{remote_branch}"),
-                        true,
-                        tags,
-                        set_upstream,
-                        cx,
-                    )
-                });
+            ConfirmKind::ForcePush { tab, offer } => {
+                tab.update(cx, |view, cx| view.force_push(offer, cx));
             }
             ConfirmKind::CloseRepo { tab } => {
                 if let Some(index) = self.tabs.iter().position(|t| t.view == tab) {
@@ -1324,6 +1312,7 @@ impl KatanaApp {
                 dialog.force,
                 dialog.tags,
                 dialog.set_upstream,
+                dialog.lease.clone(),
                 cx,
             )
         });

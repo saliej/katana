@@ -239,6 +239,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && !view.stats_loading
                 && !view.file_diff_loading
                 && !view.file_diff_checking
+                && view.pending_lookups == 0
                 && view
                     .settings_page
                     .as_ref()
