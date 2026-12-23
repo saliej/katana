@@ -146,6 +146,18 @@ pub struct MenuContext<'a> {
     pub head_id: Option<&'a str>,
     /// All branches / bookmarks (jj: whether remote ones are tracked).
     pub branches: &'a [Branch],
+    /// jj: change ids shared by several visible commits (divergent), which
+    /// jj refuses as revisions: those commits are named by commit id.
+    pub divergent: &'a [String],
+}
+
+/// jj: how to name `commit` in a command: its change id (which follows
+/// rewrites), or its commit id when the change id is divergent.
+fn jj_rev(commit: &Commit, divergent: &[String]) -> String {
+    match &commit.change_id {
+        Some(change) if !divergent.contains(change) => change.clone(),
+        _ => commit.id.clone(),
+    }
 }
 
 pub fn commit_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
@@ -298,7 +310,17 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                 ),
                 _ => MenuEntry::disabled("Move to Parent of Working Copy"),
             },
-            MenuEntry::item("Rename...", MenuAction::JjRenameBookmark(name.clone())),
+            // A deleted bookmark (no target, not conflicted) cannot be renamed.
+            if target == "-"
+                && !ctx
+                    .branches
+                    .iter()
+                    .any(|b| !b.is_remote && &b.name == name && b.conflict)
+            {
+                MenuEntry::disabled("Rename...")
+            } else {
+                MenuEntry::item("Rename...", MenuAction::JjRenameBookmark(name.clone()))
+            },
             MenuEntry::Separator,
             MenuEntry::item("Delete...", MenuAction::RequestDeleteBranch(name.clone())),
             MenuEntry::Separator,
@@ -649,7 +671,7 @@ fn jj_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     ));
     entries.push(MenuEntry::item(
         "Move Bookmark Here...",
-        MenuAction::JjMoveBookmarkHere(commit.change_id.clone().unwrap_or_else(|| id.clone())),
+        MenuAction::JjMoveBookmarkHere(jj_rev(commit, ctx.divergent)),
     ));
     entries.push(MenuEntry::item(
         "New Tag...",
@@ -753,6 +775,7 @@ mod tests {
             current_branch: Some("main"),
             head_id: Some("ffff"),
             branches: &[],
+            divergent: &[],
         };
         let menu = commit_menu(&c, &ctx);
         let top = labels(&menu);
@@ -804,6 +827,7 @@ mod tests {
             current_branch: Some("main"),
             head_id: Some("abc"),
             branches: &[],
+            divergent: &[],
         };
         let menu = commit_menu(&c, &ctx);
         let merge = find_action(&menu, &["Merge into 'main'"]).unwrap();
@@ -817,6 +841,7 @@ mod tests {
             current_branch: None,
             head_id: None,
             branches: &[],
+            divergent: &[],
         };
         assert!(find_action(&commit_menu(&c, &ctx), &["Reset 'HEAD' to Here"]).is_some());
     }
@@ -886,6 +911,7 @@ mod tests {
             current_branch: None,
             head_id: None,
             branches: &[],
+            divergent: &[],
         };
         let menu = commit_menu(&c, &ctx);
         assert_eq!(

@@ -1647,6 +1647,7 @@ impl RepoView {
                 current_branch: current_branch.as_deref(),
                 head_id: head_id.as_deref(),
                 branches: &self.snapshot.branches,
+                divergent: &self.divergent_changes(),
             },
         );
         self.context_menu = Some(ContextMenuState {
@@ -2631,25 +2632,68 @@ impl RepoView {
         true
     }
 
-    /// jj: the change ids of the working copy and its first parent.
+    /// jj: change ids shared by several visible commits (divergent).
+    pub(crate) fn divergent_changes(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut divergent = Vec::new();
+        for change in self
+            .snapshot
+            .commits
+            .iter()
+            .filter_map(|c| c.change_id.as_ref())
+        {
+            if !seen.insert(change) && !divergent.contains(change) {
+                divergent.push(change.clone());
+            }
+        }
+        divergent
+    }
+
+    /// jj: how to name the working copy and its (first) parent in a
+    /// command: `@` and `@-`, which jj resolves after snapshotting, so they
+    /// work even when the change ids are divergent or the working copy was
+    /// rewritten since the last refresh. A merge's first parent is named by
+    /// change id (or commit id when that is divergent).
     fn jj_working_copy_changes(&self) -> Option<(String, Option<String>)> {
         if self.repo.kind != VcsKind::Jj {
             return None;
         }
         let commits = &self.snapshot.commits;
         let working = commits.iter().find(|c| c.is_working_copy)?;
-        let parent = working
-            .parents
-            .first()
-            .and_then(|id| commits.iter().find(|c| &c.id == id))
-            .map(|c| c.change_id.clone().unwrap_or_else(|| c.id.clone()));
-        Some((
-            working
-                .change_id
-                .clone()
-                .unwrap_or_else(|| working.id.clone()),
-            parent,
-        ))
+        let parent = match working.parents.as_slice() {
+            [] => None,
+            [_] => Some("@-".to_string()),
+            [first, ..] => {
+                let divergent = self.divergent_changes();
+                commits
+                    .iter()
+                    .find(|c| &c.id == first)
+                    .map(|c| match &c.change_id {
+                        Some(change) if !divergent.contains(change) => change.clone(),
+                        _ => c.id.clone(),
+                    })
+            }
+        };
+        Some(("@".to_string(), parent))
+    }
+
+    /// jj: tell when `name` exists on a remote without being tracked (a new
+    /// local bookmark of that name would not be connected to it).
+    fn warn_untracked_remote_namesake(&mut self, name: &str, cx: &mut Context<Self>) {
+        let untracked: Vec<String> = self
+            .snapshot
+            .branches
+            .iter()
+            .filter(|b| b.jj_remote().is_some() && b.jj_local_name() == name && !b.tracked)
+            .map(|b| b.name.clone())
+            .collect();
+        if let Some(remote) = untracked.first() {
+            self.emit_toast(
+                format!("`{remote}` exists but is not tracked: Track it to connect it to `{name}`"),
+                false,
+                cx,
+            );
+        }
     }
 
     pub fn jj_set_bookmark(&mut self, name: String, rev: String, cx: &mut Context<Self>) -> bool {
@@ -2658,35 +2702,59 @@ impl RepoView {
             self.emit_toast("Enter a bookmark name".to_string(), true, cx);
             return false;
         }
-        self.run_op_started("Move bookmark", Op::Jj(JjOp::BookmarkSet { name, rev }), cx)
+        let is_new = !self
+            .snapshot
+            .branches
+            .iter()
+            .any(|b| !b.is_remote && b.name == name);
+        let started = self.run_op_started(
+            "Move bookmark",
+            Op::Jj(JjOp::BookmarkSet {
+                name: name.clone(),
+                rev,
+            }),
+            cx,
+        );
+        if started && is_new {
+            self.warn_untracked_remote_namesake(&name, cx);
+        }
+        started
     }
 
     /// Ask which bookmark to point at change `rev` (an existing one moves,
     /// a new name creates one).
     fn prompt_move_bookmark(&mut self, rev: String, cx: &mut Context<Self>) {
         let tab = cx.entity();
-        // A guess: the only bookmark, or one on the working copy's parent.
+        // A guess: the only bookmark not already here, else one on the
+        // working copy or its parent (what was just worked on).
+        let commits = &self.snapshot.commits;
+        let here: Option<&str> = commits
+            .iter()
+            .find(|c| c.change_id.as_deref() == Some(rev.as_str()) || c.id == rev)
+            .map(|c| c.id.as_str());
+        let points_at =
+            |b: &crate::vcs::Branch, id: &str| !b.target.is_empty() && id.starts_with(&b.target);
         let locals: Vec<&crate::vcs::Branch> = self
             .snapshot
             .branches
             .iter()
-            .filter(|b| !b.is_remote)
+            .filter(|b| !b.is_remote && b.target != "-")
+            .filter(|b| !here.is_some_and(|id| points_at(b, id)))
             .collect();
-        let near = self
-            .jj_working_copy_changes()
-            .and_then(|(_, parent)| parent)
-            .and_then(|parent| {
-                self.snapshot
-                    .commits
-                    .iter()
-                    .find(|c| c.change_id.as_deref() == Some(parent.as_str()))
-                    .map(|c| c.id.clone())
-            });
+        let near: Vec<&str> = commits
+            .iter()
+            .find(|c| c.is_working_copy)
+            .map(|c| {
+                let mut ids = vec![c.id.as_str()];
+                ids.extend(c.parents.iter().map(String::as_str));
+                ids
+            })
+            .unwrap_or_default();
         let guess = match locals.as_slice() {
             [only] => only.name.clone(),
             _ => locals
                 .iter()
-                .find(|b| near.as_deref().is_some_and(|id| id.starts_with(&b.target)))
+                .find(|b| near.iter().any(|id| points_at(b, id)))
                 .map(|b| b.name.clone())
                 .unwrap_or_default(),
         };
@@ -2739,26 +2807,36 @@ impl RepoView {
             self.emit_toast("Enter a new name".to_string(), true, cx);
             return false;
         }
+        // A deleted bookmark (still listed while its remote is tracked)
+        // does not count: jj renames onto it.
         if self
             .snapshot
             .branches
             .iter()
-            .any(|b| !b.is_remote && b.name == new)
+            .any(|b| !b.is_remote && b.name == new && (b.target != "-" || b.conflict))
         {
             self.emit_toast(format!("`{new}` already exists"), true, cx);
             return false;
         }
-        self.run_op_started(
+        let started = self.run_op_started(
             "Rename bookmark",
-            Op::Jj(JjOp::BookmarkRename { old, new }),
+            Op::Jj(JjOp::BookmarkRename {
+                old,
+                new: new.clone(),
+            }),
             cx,
-        )
+        );
+        if started {
+            self.sidebar_selected = Some(format!("branch:{new}"));
+            self.warn_untracked_remote_namesake(&new, cx);
+        }
+        started
     }
 
-    /// Run an operation; false (with a toast) when another is running.
+    /// Run an operation; false (with a toast) when none could start
+    /// (another is running, or the repository is still loading).
     fn run_op_started(&mut self, label: &str, op: Op, cx: &mut Context<Self>) -> bool {
-        if self.operation.is_some() {
-            self.emit_toast("Another operation is still running…".to_string(), true, cx);
+        if self.busy(cx) {
             return false;
         }
         self.run_op(label, op, false, cx);

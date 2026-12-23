@@ -2730,6 +2730,20 @@ fn scripted_ui_jj_moves_renames_and_tracks_bookmarks() {
         .collect();
     assert!(!names.contains(&"main".to_string()), "{names:?}");
 
+    // A name jj must quote (`#` is revset syntax): moved and renamed.
+    run_jj(&repo, &["bookmark", "create", "\"fix#12\"", "-r", "@-"]);
+    send("refresh");
+    send("wait");
+    send("sidebar-menu branch:fix#12");
+    send("menu-run Move to Working Copy");
+    send("wait");
+    assert_eq!(on("\"fix#12\""), "", "now on the (empty) working copy");
+    send("sidebar-menu branch:fix#12");
+    send("menu-run Rename...");
+    send("dialog-submit fix#13");
+    send("wait");
+    assert_eq!(on("\"fix#13\""), "", "{}", send("state")["toasts"]);
+
     // Untrack and track a remote bookmark.
     run_jj(&repo, &["git", "push", "--bookmark", "trunk"]);
     send("refresh");
