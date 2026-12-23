@@ -377,6 +377,11 @@ pub enum ConfirmKind {
     AbortOperation {
         tab: Entity<RepoView>,
     },
+    /// Unstage a submodule and check out its recorded commit.
+    ResetSubmodule {
+        tab: Entity<RepoView>,
+        path: String,
+    },
     /// Close the repository's tab (Repository Settings).
     CloseRepo {
         tab: Entity<RepoView>,
@@ -443,6 +448,8 @@ pub enum RepoEvent {
     Prompt(PromptDialog),
     /// Open the Add Remote dialog for this tab.
     AddRemote(Entity<RepoView>),
+    /// Open (or switch to) the repository at this path in a tab.
+    OpenRepository(std::path::PathBuf),
 }
 
 impl EventEmitter<RepoEvent> for RepoView {}
@@ -1211,6 +1218,7 @@ impl RepoView {
             remotes: &self.snapshot.remotes,
             tags: &self.snapshot.tags,
             stashes: &self.snapshot.stashes,
+            submodules: &self.snapshot.submodules,
         }
     }
 
@@ -1296,6 +1304,12 @@ impl RepoView {
             }
             SidebarItem::Stash { index } => self.select_stash(*index, cx),
             SidebarItem::Operations => self.set_section(Section::Stashes, cx),
+            // Double-click opens it, like a repository.
+            SidebarItem::Submodule(path) => {
+                if click_count >= 2 {
+                    self.open_submodule(path, cx);
+                }
+            }
         }
         self.sidebar_selected = Some(row.key.clone());
         cx.notify();
@@ -1669,6 +1683,13 @@ impl RepoView {
                 current_branch: current_branch.as_deref(),
                 remote_url: remote_url.as_deref(),
                 has_stashes: !self.snapshot.stashes.is_empty(),
+                submodule: match &row.item {
+                    SidebarItem::Submodule(path) => {
+                        self.snapshot.submodules.iter().find(|s| &s.path == path)
+                    }
+                    _ => None,
+                },
+                uninitialized_submodules: self.snapshot.submodules.iter().any(|s| !s.initialized()),
             },
         );
         if entries.is_empty() {
@@ -1738,6 +1759,8 @@ impl RepoView {
             MenuAction::RequestClearStashes => self.request_clear_stashes(cx),
             MenuAction::ShowOperations => self.set_section(Section::Stashes, cx),
             MenuAction::JjUndo => self.jj_undo(cx),
+            MenuAction::OpenSubmodule(path) => self.open_submodule(&path, cx),
+            MenuAction::UpdateSubmodules { paths, init } => self.update_submodules(paths, init, cx),
         }
         cx.notify();
     }
@@ -2497,6 +2520,49 @@ impl RepoView {
         }
     }
 
+    /// Open the submodule at `path` in its own tab (or switch to it).
+    pub fn open_submodule(&mut self, path: &str, cx: &mut Context<Self>) {
+        let dir = self.repo.path.join(path);
+        if !self
+            .snapshot
+            .submodules
+            .iter()
+            .any(|s| s.path == path && s.initialized())
+        {
+            self.emit_toast(
+                format!("`{path}` is not initialized: use Initialize and Update first"),
+                true,
+                cx,
+            );
+            return;
+        }
+        cx.emit(RepoEvent::OpenRepository(dir));
+    }
+
+    pub fn reset_submodule(&mut self, path: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Reset submodule",
+            Op::Git(GitOp::ResetSubmodule(path)),
+            false,
+            cx,
+        );
+    }
+
+    pub fn update_submodules(&mut self, paths: Vec<String>, init: bool, cx: &mut Context<Self>) {
+        let label = match (init, paths.len()) {
+            (true, 1) => "Initialize submodule",
+            (true, _) => "Initialize submodules",
+            (false, 1) => "Update submodule",
+            (false, _) => "Update submodules",
+        };
+        self.run_op(
+            label,
+            Op::Git(GitOp::SubmoduleUpdate { paths, init }),
+            false,
+            cx,
+        );
+    }
+
     pub fn prompt_add_remote(&mut self, cx: &mut Context<Self>) {
         cx.emit(RepoEvent::AddRemote(cx.entity()));
     }
@@ -2581,6 +2647,18 @@ impl RepoView {
     pub fn request_discard_file(&mut self, file: &ChangedFile, cx: &mut Context<Self>) {
         let tab = cx.entity();
         let (title, message, confirm_label, kind) = match self.repo.kind {
+            VcsKind::Git if self.snapshot.submodules.iter().any(|s| s.path == file.path) => (
+                "Reset submodule".to_string(),
+                format!(
+                    "Unstage `{}` and check it out at the commit the repository records? Commits made in it stay in its history; edits inside it are not discarded (open the submodule for that).",
+                    file.path
+                ),
+                "Reset".to_string(),
+                ConfirmKind::ResetSubmodule {
+                    tab,
+                    path: file.path.clone(),
+                },
+            ),
             VcsKind::Git => {
                 let untracked = file.status == FileStatus::Untracked;
                 let message = if untracked && file.path.ends_with('/') {

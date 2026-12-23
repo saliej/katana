@@ -1,6 +1,7 @@
 //! Git backend: talks to the `git` CLI.
 
 mod startup;
+mod submodules;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -58,6 +59,27 @@ struct StatusInfo {
     ahead: u32,
     behind: u32,
     files: Vec<ChangedFile>,
+    /// Submodule entries' state, from porcelain v2's `S<c><m><u>` field.
+    submodules: HashMap<String, SubmoduleFlags>,
+}
+
+/// What `git status` says about a submodule's working tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubmoduleFlags {
+    pub moved: bool,
+    pub modified: bool,
+    pub untracked: bool,
+}
+
+/// Porcelain v2's `<sub>` field: `N...` for a non-submodule, else
+/// `S<c><m><u>` (commit changed, tracked changes, untracked files).
+fn submodule_flags(field: &str) -> Option<SubmoduleFlags> {
+    let flags = field.strip_prefix('S')?.as_bytes();
+    (flags.len() == 3).then(|| SubmoduleFlags {
+        moved: flags[0] == b'C',
+        modified: flags[1] == b'M',
+        untracked: flags[2] == b'U',
+    })
 }
 
 fn detect_in_progress(cwd: &Path) -> Option<InProgressKind> {
@@ -107,6 +129,7 @@ fn parse_status(raw: &str) -> StatusInfo {
         ahead: 0,
         behind: 0,
         files: Vec::new(),
+        submodules: HashMap::new(),
     };
 
     let tokens: Vec<&str> = raw.split('\0').collect();
@@ -150,6 +173,9 @@ fn parse_status(raw: &str) -> StatusInfo {
             }
             let xy = fields[0];
             let path = fields[7].to_string();
+            if let Some(flags) = submodule_flags(fields[1]) {
+                info.submodules.insert(path.clone(), flags);
+            }
             let x = xy.chars().next().unwrap_or('.');
             let y = xy.chars().nth(1).unwrap_or('.');
             let staged = x != '.';
@@ -177,6 +203,9 @@ fn parse_status(raw: &str) -> StatusInfo {
             }
             let xy = fields[0];
             let path = fields[8].to_string();
+            if let Some(flags) = submodule_flags(fields[1]) {
+                info.submodules.insert(path.clone(), flags);
+            }
             let orig = if index < tokens.len() {
                 let orig = tokens[index];
                 index += 1;
@@ -851,6 +880,7 @@ pub fn load_with_preview(
         branches,
         tags,
         stashes,
+        submodules: submodules::load(cwd, &status.submodules),
         operations: Vec::new(),
         remotes,
         status_note,
@@ -930,6 +960,7 @@ pub fn commit_diff(repo: &Repo, commit: &Commit) -> Result<String, String> {
             "--no-ext-diff",
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            "--submodule=short",
             "--format=",
             "--patch",
             "--find-renames",
@@ -952,6 +983,7 @@ pub fn stash_diff(repo: &Repo, commit: &str) -> Result<String, String> {
         "--no-ext-diff",
         "--src-prefix=a/",
         "--dst-prefix=b/",
+        "--submodule=short",
     ];
     let mut with_untracked: Vec<&str> = base.to_vec();
     with_untracked.extend(["--include-untracked", commit]);
@@ -1044,11 +1076,14 @@ const MAX_UNTRACKED_DIFF_BYTES: u64 = 1_048_576;
 /// whatever the user's config says (`diff.external`, `diff.noprefix`,
 /// textconv drivers, `diff.mnemonicPrefix`). Diffs only shown (commits,
 /// stashes) keep textconv but use the rest.
-pub(crate) const PLAIN_DIFF_FLAGS: [&str; 4] = [
+pub(crate) const PLAIN_DIFF_FLAGS: [&str; 5] = [
     "--no-ext-diff",
     "--no-textconv",
     "--src-prefix=a/",
     "--dst-prefix=b/",
+    // Submodules as `Subproject commit <id>` lines, whatever
+    // `diff.submodule` says (git apply needs this form).
+    "--submodule=short",
 ];
 
 /// `git diff` for working-tree changes, as raw bytes (hunks of it are fed
@@ -1519,6 +1554,25 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
             git_combined(cwd, &["push", "--set-upstream", remote.trim(), &refspec])
         }
         GitOp::WriteCommitGraph => config::rebuild_commit_graph(repo),
+        GitOp::ResetSubmodule(path) => {
+            let paths = vec![path.clone()];
+            if has_head(cwd) {
+                run_paths(cwd, &["restore", "--staged"], &paths)?;
+            }
+            run_paths(cwd, &["submodule", "update", "--recursive"], &paths)
+        }
+        GitOp::SubmoduleUpdate { paths, init } => {
+            // Checks out the recorded commits (cloning what is missing),
+            // in nested submodules too.
+            let mut args = vec!["submodule".to_string(), "update".to_string()];
+            if *init {
+                args.push("--init".to_string());
+            }
+            args.push("--recursive".to_string());
+            args.push("--".to_string());
+            args.extend(paths.iter().cloned());
+            combined_output(cwd, "git", &args)
+        }
         GitOp::PruneRemote(name) => {
             validate_remote_name(name)?;
             git_str(cwd, &["remote", "prune", "--", name.trim()])

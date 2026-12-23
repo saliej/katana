@@ -380,6 +380,7 @@ pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
         branches,
         tags,
         stashes: Vec::new(),
+        submodules: Vec::new(),
         operations,
         remotes,
         status_note: note,

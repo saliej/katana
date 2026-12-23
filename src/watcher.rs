@@ -46,6 +46,14 @@ pub fn classify(root: &Path, git_dirs: &[PathBuf], path: &Path, kind: VcsKind) -
         .collect();
     let first = parts.first()?;
     match first.as_str() {
+        // A submodule's git directory (`.git/modules/<name>/...`, nested
+        // ones under `modules/` again): its HEAD, index and refs count.
+        ".git" if parts.get(1).is_some_and(|p| p == "modules") => {
+            let at = parts[2..]
+                .iter()
+                .position(|p| GIT_STATE.contains(&p.as_str()))?;
+            git_metadata(&parts[2 + at..]).then_some(Change::Metadata)
+        }
         ".git" => git_metadata(&parts[1..]).then_some(Change::Metadata),
         ".jj" => {
             // Only new operations (jj commands run elsewhere) matter; the
@@ -60,6 +68,22 @@ pub fn classify(root: &Path, git_dirs: &[PathBuf], path: &Path, kind: VcsKind) -
     }
 }
 
+/// The entries of a git directory whose changes affect what the view shows.
+const GIT_STATE: [&str; 12] = [
+    "HEAD",
+    "index",
+    "refs",
+    "packed-refs",
+    "FETCH_HEAD",
+    "ORIG_HEAD",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
+
 /// Whether a path inside `.git` (given as its components) affects what the
 /// view shows.
 fn git_metadata(parts: &[String]) -> bool {
@@ -70,21 +94,34 @@ fn git_metadata(parts: &[String]) -> bool {
     if name.ends_with(".lock") {
         return false;
     }
-    matches!(
-        first.as_str(),
-        "HEAD"
-            | "index"
-            | "refs"
-            | "packed-refs"
-            | "FETCH_HEAD"
-            | "ORIG_HEAD"
-            | "MERGE_HEAD"
-            | "CHERRY_PICK_HEAD"
-            | "REVERT_HEAD"
-            | "rebase-merge"
-            | "rebase-apply"
-            | "sequencer"
-    )
+    GIT_STATE.contains(&first.as_str())
+}
+
+/// The git directories of submodules (and their nested submodules) under
+/// `<common>/modules`: each directory there holding a `HEAD`.
+pub fn submodule_git_dirs(common: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(common.join("modules"), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) || depth > 12 {
+                continue;
+            }
+            if path.join("HEAD").is_file() {
+                // A git directory; its nested submodules live in `modules`.
+                stack.push((path.join("modules"), depth + 1));
+                found.push(path);
+            } else {
+                // A name with `/` in it: keep looking below.
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    found
 }
 
 /// A running watcher; dropping it stops watching.
@@ -188,11 +225,17 @@ fn skipped_dirs(repo: &Repo) -> Vec<PathBuf> {
         .into_iter()
         .map(|dir| root.join(dir.trim_end_matches('/')))
         .collect();
+    // Submodules' git directories are watched for HEAD, index and refs
+    // only, not their object stores.
+    for dir in submodule_git_dirs(&root.join(".git")) {
+        for heavy in ["objects", "logs", "lfs"] {
+            dirs.push(dir.join(heavy));
+        }
+    }
     for internal in [
         ".git/objects",
         ".git/logs",
         ".git/lfs",
-        ".git/modules",
         ".jj/repo/store",
         ".jj/repo/op_store",
         ".jj/repo/index",
@@ -318,6 +361,13 @@ pub fn state_fingerprint(repo: &Repo) -> u64 {
             stamp(&git_dir.join(name), &mut hasher);
         }
         stamp(&common.join("packed-refs"), &mut hasher);
+        // A commit or checkout inside a submodule changes what the parent
+        // reports for it.
+        for dir in submodule_git_dirs(&common) {
+            std::fs::read(dir.join("HEAD")).ok().hash(&mut hasher);
+            stamp(&dir.join("index"), &mut hasher);
+            stamp(&dir.join("packed-refs"), &mut hasher);
+        }
         let mut stack = vec![common.join("refs")];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -381,6 +431,13 @@ mod tests {
         ] {
             assert_eq!(class(path, git), Some(Change::Metadata), "{path}");
         }
+        assert_eq!(class(".git/modules/lib/HEAD", git), Some(Change::Metadata));
+        assert_eq!(
+            class(".git/modules/vendor/lib/modules/inner/refs/heads/main", git),
+            Some(Change::Metadata)
+        );
+        assert_eq!(class(".git/modules/lib/objects/ab/cd", git), None);
+        assert_eq!(class(".git/modules/lib/index.lock", git), None);
         for path in [
             ".git/objects/ab/cdef",
             ".git/logs/HEAD",

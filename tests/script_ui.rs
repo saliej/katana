@@ -2437,3 +2437,227 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+#[test]
+fn scripted_ui_lists_initializes_opens_and_resets_submodules() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let lib = make_git_repo("submodule-lib");
+    run_git(&lib, &["add", "."]);
+    run_git(&lib, &["commit", "-qm", "Lib work"]);
+    let parent = make_git_repo("submodule-parent");
+    let allow = ["-c", "protocol.file.allow=always"];
+    let lib_url = lib.path().display().to_string();
+    let mut add = allow.to_vec();
+    add.extend(["submodule", "add", "-q", &lib_url, "vendor/lib"]);
+    run_git(&parent, &add);
+    run_git(&parent, &["commit", "-qam", "Add lib"]);
+    // A clone without its submodules: "not initialized".
+    let clones = temp_dir("submodule-clones");
+    let clone = clones.path().join("app");
+    run_git(
+        clones.path(),
+        &["clone", "-q", &parent.path().display().to_string(), "app"],
+    );
+
+    let mut child = katana_cmd()
+        // Local-path submodules need this (git refuses them by default).
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
+        .env("GIT_CONFIG_VALUE_0", "always")
+        .arg("--control")
+        .arg(&clone)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    let sidebar_row = |state: &Value, key: &str| {
+        state["tabs"][0]["sidebar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == key)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    send("wait");
+    let state = send("state");
+    assert_eq!(state["tabs"][0]["submodules"][0]["path"], "vendor/lib");
+    assert_eq!(
+        state["tabs"][0]["submodules"][0]["state"],
+        "not initialized"
+    );
+    let row = sidebar_row(&state, "submodule:vendor/lib");
+    assert_eq!(
+        row["note"], "not initialized",
+        "{}",
+        state["tabs"][0]["sidebar"]
+    );
+
+    // Right-click > Initialize and Update.
+    let menu = send("sidebar-menu submodule:vendor/lib");
+    assert!(menu.to_string().contains("Initialize and Update"), "{menu}");
+    send("menu-run Initialize and Update");
+    send("wait");
+    let state = send("state");
+    assert_eq!(
+        state["tabs"][0]["submodules"][0]["state"], "up to date",
+        "{}",
+        state["toasts"]
+    );
+    assert_eq!(
+        sidebar_row(&state, "submodule:vendor/lib")["note"],
+        Value::Null
+    );
+    assert!(clone.join("vendor/lib/notes.txt").is_file());
+
+    // A commit inside it shows as new commits and a changed entry; Discard
+    // offers to reset it.
+    let inner = clone.join("vendor/lib");
+    std::fs::write(inner.join("notes.txt"), "moved on\n").unwrap();
+    run_git(
+        &inner,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@x",
+            "commit",
+            "-qam",
+            "Inner change",
+        ],
+    );
+    send("refresh");
+    send("wait");
+    let state = send("state");
+    assert_eq!(state["tabs"][0]["submodules"][0]["state"], "new commits");
+    assert!(
+        state["tabs"][0]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "vendor/lib"),
+        "{}",
+        state["tabs"][0]["files"]
+    );
+    send("section changes");
+    send("select-file vendor/lib unstaged");
+    send("wait");
+    let diff = send("state")["tabs"][0]["diff_text"].clone();
+    assert!(
+        diff.as_str().unwrap_or("").contains("+Subproject commit"),
+        "{diff}"
+    );
+    send("discard vendor/lib");
+    assert_eq!(send("state")["overlay"]["title"], "Reset submodule");
+    send("dialog-confirm");
+    send("wait");
+    assert_eq!(
+        send("state")["tabs"][0]["submodules"][0]["state"],
+        "up to date"
+    );
+
+    // Open Submodule: its own tab.
+    send("sidebar-menu submodule:vendor/lib");
+    send("menu-run Open Submodule");
+    send("wait");
+    let state = send("state");
+    let tabs = state["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 2);
+    assert!(
+        tabs[1]["path"].as_str().unwrap().ends_with("vendor/lib"),
+        "{}",
+        tabs[1]["path"]
+    );
+    assert_eq!(state["active"], 1);
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}
+
+#[test]
+fn file_watcher_sees_commits_inside_submodules() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let lib = make_git_repo("watch-sub-lib");
+    run_git(&lib, &["add", "."]);
+    run_git(&lib, &["commit", "-qm", "Lib work"]);
+    let parent = make_git_repo("watch-sub-parent");
+    let lib_url = lib.path().display().to_string();
+    run_git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &lib_url,
+            "lib",
+        ],
+    );
+    run_git(&parent, &["commit", "-qam", "Add lib"]);
+    let mut child = katana_cmd()
+        .env("KATANA_SCRIPT_WATCH", "1")
+        .arg("--control")
+        .arg(parent.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        read_line_value(&mut reader)
+    };
+    send("wait");
+    poll_state(&mut send, Duration::from_secs(10), &|s| {
+        s["tabs"][0]["watching"] == true
+    });
+    let inner = parent.join("lib");
+    std::fs::write(inner.join("notes.txt"), "inner\n").unwrap();
+    // The edit first (a working-tree event) ...
+    let state = poll_state(&mut send, Duration::from_secs(10), &|s| {
+        s["tabs"][0]["submodules"][0]["state"] == "modified"
+    });
+    assert_eq!(state["tabs"][0]["submodules"][0]["state"], "modified");
+    std::thread::sleep(Duration::from_millis(800));
+    // ... then the commit, which only touches .git/modules/lib.
+    run_git(
+        &inner,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@x",
+            "commit",
+            "-qam",
+            "Inner",
+        ],
+    );
+    let state = poll_state(&mut send, Duration::from_secs(10), &|s| {
+        s["tabs"][0]["submodules"][0]["state"] == "new commits"
+    });
+    assert_eq!(
+        state["tabs"][0]["submodules"][0]["state"], "new commits",
+        "watcher missed a commit inside a submodule"
+    );
+    let _ = send("quit");
+    let _ = child.wait();
+}

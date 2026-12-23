@@ -325,8 +325,15 @@ fn stashes(repo: &Repository) -> Result<Vec<Stash>> {
 
 fn status(cwd: &Path) -> Result<StatusInfo> {
     let repo = open_native(cwd)?;
+    // Submodule entries need git's view of their working trees (the
+    // S<c><m><u> state); an empty or stale `.gitmodules` alone does not.
+    let index = repo.index_or_empty()?;
     ensure!(
-        !cwd.join(".gitmodules").is_file() && !repo.index_or_empty()?.is_sparse(),
+        !index.is_sparse()
+            && !index
+                .entries()
+                .iter()
+                .any(|entry| entry.mode == gix::index::entry::Mode::COMMIT),
         "use porcelain for submodules and sparse indexes"
     );
     let head = repo.head()?;
@@ -342,6 +349,7 @@ fn status(cwd: &Path) -> Result<StatusInfo> {
         ahead: 0,
         behind: 0,
         files: Vec::new(),
+        submodules: HashMap::new(),
     };
     if let Some(name) = head.referent_name()
         && let Some(upstream) = repo.branch_remote_tracking_ref_name(name, Direction::Fetch)

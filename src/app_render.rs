@@ -367,14 +367,7 @@ impl KatanaApp {
                 cx,
             ),
             Overlay::AddRemote(dialog) => self.render_add_remote_overlay(dialog, window, cx),
-            Overlay::Clone(dialog) => self.render_clone_overlay(
-                dialog.url_input,
-                dialog.dest_input,
-                dialog.error,
-                dialog.busy,
-                window,
-                cx,
-            ),
+            Overlay::Clone(dialog) => self.render_clone_overlay(dialog, window, cx),
             Overlay::Blame(dialog) => {
                 let dialog = crate::app::BlameDialog {
                     path: dialog.path,
@@ -1299,13 +1292,17 @@ impl KatanaApp {
 
     fn render_clone_overlay(
         &mut self,
-        url_input: Entity<ui::Editor>,
-        dest_input: Entity<ui::Editor>,
-        error: Option<String>,
-        busy: bool,
+        dialog: crate::app::CloneDialog,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let crate::app::CloneDialog {
+            url_input,
+            dest_input,
+            error,
+            busy,
+            submodules,
+        } = dialog;
         let url_view = ui::input_view(url_input, window, cx, None, px(34.));
         let dest_view = ui::input_view(dest_input, window, cx, None, px(34.));
         let mut panel = div()
@@ -1344,7 +1341,40 @@ impl KatanaApp {
                     .text_color(rgb(theme::TEXT_DIM))
                     .child("Destination folder (optional — derived from the URL)"),
             )
-            .child(dest_view);
+            .child(dest_view)
+            .child(
+                div()
+                    .id("clone-submodules")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if submodules {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_STRONG
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(submodules, |el| el.child(ui::check_mark(theme::ACCENT))),
+                    )
+                    .child("Clone submodules too")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        if let Some(Overlay::Clone(dialog)) = &mut this.overlay {
+                            dialog.submodules = !dialog.submodules;
+                            cx.notify();
+                        }
+                    })),
+            );
 
         if let Some(err) = error {
             panel = panel.child(

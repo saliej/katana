@@ -84,6 +84,8 @@ pub struct CloneDialog {
     pub dest_input: Entity<Editor>,
     pub error: Option<String>,
     pub busy: bool,
+    /// Also clone the submodules (`--recurse-submodules`).
+    pub submodules: bool,
 }
 
 #[derive(Clone)]
@@ -155,6 +157,7 @@ pub enum CmdId {
     GoChanges,
     GoRemotes,
     GoSettings,
+    UpdateSubmodules,
     GoStashes,
     AddRemote,
     CherryPick,
@@ -735,6 +738,7 @@ impl KatanaApp {
                 cx.notify();
             }
             RepoEvent::AddRemote(tab) => app.open_add_remote_dialog(tab.clone(), cx),
+            RepoEvent::OpenRepository(path) => app.open_or_switch_to(path.clone(), cx),
             RepoEvent::Prompt(dialog) => {
                 app.invalidate_overlay_request();
                 app.pending_focus = Some(dialog.input.read(cx).focus_handle.clone());
@@ -797,6 +801,21 @@ impl KatanaApp {
         self.save_session();
         self.sync_title(cx);
         cx.notify();
+    }
+
+    /// Switch to the tab of the repository at `path`, opening it if needed.
+    pub(crate) fn open_or_switch_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let repo = match vcs::detect(&path) {
+            Ok(repo) => repo,
+            Err(err) => {
+                self.push_toast(err, true, cx);
+                return;
+            }
+        };
+        match self.tabs.iter().position(|t| t.path == repo.path) {
+            Some(index) => self.switch_tab(index, cx),
+            None => self.open_repo(repo, cx),
+        }
     }
 
     pub(crate) fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1163,6 +1182,9 @@ impl KatanaApp {
             ConfirmKind::DeleteTag { tab, name } => {
                 tab.update(cx, |view, cx| view.delete_tag(name, cx));
             }
+            ConfirmKind::ResetSubmodule { tab, path } => {
+                tab.update(cx, |view, cx| view.reset_submodule(path, cx));
+            }
             ConfirmKind::CloseRepo { tab } => {
                 if let Some(index) = self.tabs.iter().position(|t| t.view == tab) {
                     self.close_tab(index, cx);
@@ -1286,11 +1308,16 @@ impl KatanaApp {
             dest_input,
             error: None,
             busy: false,
+            submodules: true,
         }));
         cx.notify();
     }
 
     pub(crate) fn start_clone(&mut self, url: String, dest: String, cx: &mut Context<Self>) {
+        let submodules = match &self.overlay {
+            Some(Overlay::Clone(dialog)) => dialog.submodules,
+            _ => true,
+        };
         let url = url.trim().to_string();
         if url.is_empty() {
             self.push_toast("Repository URL cannot be empty".to_string(), true, cx);
@@ -1328,7 +1355,7 @@ impl KatanaApp {
                 .background_spawn(async move {
                     let url = url;
                     let dest_for_clone = dest_path.clone();
-                    let output = vcs::clone_repo(&url, &dest_for_clone)?;
+                    let output = vcs::clone_repo(&url, &dest_for_clone, submodules)?;
                     let repo = vcs::detect(&dest_for_clone)?;
                     Ok::<(String, Repo), String>((output, repo))
                 })
@@ -1815,6 +1842,14 @@ impl KatanaApp {
                 id: CmdId::GoRemotes,
                 label: "Go to Remotes".into(),
                 detail: "Show configured remotes".into(),
+                shortcut: "",
+                enabled: has_tab,
+                context: None,
+            },
+            PaletteItem {
+                id: CmdId::UpdateSubmodules,
+                label: "Update Submodules".into(),
+                detail: "Initialize and check out every submodule's recorded commit".into(),
                 shortcut: "",
                 enabled: has_tab,
                 context: None,
@@ -2310,6 +2345,21 @@ impl KatanaApp {
             }
             CmdId::Blame => self.show_blame(cx),
             CmdId::FileHistory => self.show_file_history(cx),
+            CmdId::UpdateSubmodules => {
+                if let Some(view) = active {
+                    view.update(cx, |view, cx| {
+                        if view.snapshot.submodules.is_empty() {
+                            view.emit_toast(
+                                "This repository has no submodules".to_string(),
+                                true,
+                                cx,
+                            );
+                        } else {
+                            view.update_submodules(Vec::new(), true, cx);
+                        }
+                    });
+                }
+            }
             CmdId::GoSettings => {
                 if let Some(view) = active {
                     view.update(cx, |view, cx| {
@@ -2622,6 +2672,7 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | ConfirmKind::Reset { tab, .. }
             | ConfirmKind::Rebase { tab, .. }
             | ConfirmKind::AbortOperation { tab, .. }
+            | ConfirmKind::ResetSubmodule { tab, .. }
             | ConfirmKind::CloseRepo { tab } => tab == view,
             ConfirmKind::Quit => false,
         },
