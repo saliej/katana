@@ -1,9 +1,7 @@
 //! Version-control abstraction shared by the Git and Jujutsu backends.
 //!
-//! Katana talks to the installed `git` and `jj` command line tools. This keeps
-//! the client compatible with every repository feature those tools support
-//! (including colocated jj/git repositories, Git hooks, and jj's operation log)
-//! and works the same way on Linux, macOS and Windows.
+//! Git startup reads use gix with a CLI fallback. Writes, patches, and
+//! Jujutsu operations use the installed command-line tools.
 
 pub mod config;
 pub mod git;
@@ -410,6 +408,25 @@ pub struct LineStats {
 }
 
 impl RepoSnapshot {
+    pub fn carry_change_stats(&mut self, previous: &mut Self) {
+        if previous.staged_stats.is_empty() && previous.unstaged_stats.is_empty() {
+            return;
+        }
+        for file in &self.files {
+            if file.staged
+                && let Some((path, stats)) = previous.staged_stats.remove_entry(&file.path)
+            {
+                self.staged_stats.insert(path, stats);
+            }
+            if file.unstaged
+                && file.status != FileStatus::Untracked
+                && let Some((path, stats)) = previous.unstaged_stats.remove_entry(&file.path)
+            {
+                self.unstaged_stats.insert(path, stats);
+            }
+        }
+    }
+
     pub fn staged_count(&self) -> usize {
         self.files.iter().filter(|f| f.staged).count()
     }
@@ -1802,7 +1819,7 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TempDir {
+    pub(super) struct TempDir {
         path: PathBuf,
     }
 
@@ -1833,11 +1850,11 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> TempDir {
+    pub(super) fn temp_dir(tag: &str) -> TempDir {
         TempDir::new(tag)
     }
 
-    fn git_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
+    pub(super) fn git_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
         let mut cmd = std::process::Command::new("git");
         cmd.current_dir(dir).args(args);
         apply_test_env(&mut cmd);
@@ -1959,7 +1976,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         let repo = detect(&nested).unwrap();
         assert_eq!(repo.kind, VcsKind::Git);
-        assert_eq!(repo.path, dir.canonicalize().unwrap());
+        assert_eq!(repo.path, canonicalize(&dir).unwrap());
 
         // .jj takes priority (colocated jj + git repositories use jj).
         std::fs::create_dir_all(dir.join(".jj")).unwrap();
@@ -1972,6 +1989,46 @@ mod tests {
         // Ensure we do not accidentally detect a repository above the temp dir.
         let result = detect(&dir);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn refresh_preserves_counts_only_for_matching_paths_and_sides() {
+        let mut old = RepoSnapshot::default();
+        let mut new = RepoSnapshot::default();
+        let staged = LineStats {
+            added: Some(1),
+            removed: Some(2),
+        };
+        let unstaged = LineStats {
+            added: Some(3),
+            removed: Some(4),
+        };
+        for path in ["both", "staged", "removed", "untracked"] {
+            old.staged_stats.insert(path.into(), staged);
+            old.unstaged_stats.insert(path.into(), unstaged);
+            if path != "removed" {
+                new.files.push(ChangedFile {
+                    path: path.into(),
+                    orig_path: None,
+                    staged: path != "untracked",
+                    unstaged: path != "staged",
+                    status: if path == "untracked" {
+                        FileStatus::Untracked
+                    } else {
+                        FileStatus::Modified
+                    },
+                });
+            }
+        }
+        new.carry_change_stats(&mut old);
+        assert_eq!(
+            new.staged_stats,
+            HashMap::from([("both".into(), staged), ("staged".into(), staged)])
+        );
+        assert_eq!(
+            new.unstaged_stats,
+            HashMap::from([("both".into(), unstaged)])
+        );
     }
 
     #[test]
@@ -1999,7 +2056,12 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "hello\nworld\n").unwrap();
         std::fs::write(dir.join("b.txt"), "brand new\n").unwrap();
 
-        let snap = load(&repo).unwrap();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let snap = git::load_with_preview(&repo, Some(tx)).unwrap();
+        let preview = rx.try_recv().unwrap();
+        assert_eq!(preview[0].id, snap.commits[0].id);
+        assert!(snap.unstaged_stats.is_empty());
+        assert_eq!(git::diff_numstat(&dir, false)["a.txt"].added, Some(1));
         assert_eq!(snap.head_label, "main");
         assert_eq!(snap.commits.len(), 1);
         assert_eq!(snap.commits[0].summary, "Initial commit");
@@ -2033,7 +2095,12 @@ mod tests {
             }),
         )
         .unwrap();
-        let snap = load(&repo).unwrap();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let snap = git::load_with_preview(&repo, Some(tx)).unwrap();
+        // Reopening after an external commit first shows the cached history,
+        // then the new log, before applying branch decorations.
+        assert_eq!(rx.try_recv().unwrap()[0].summary, "Initial commit");
+        assert_eq!(rx.try_recv().unwrap()[0].summary, "Second commit");
         assert_eq!(snap.commits.len(), 2);
         assert_eq!(snap.commits[0].summary, "Second commit");
         assert_eq!(snap.head_label, "feature");
@@ -3545,7 +3612,11 @@ mod tests {
         let large = dir.join("huge.bin");
         let file = std::fs::File::create(&large).unwrap();
         file.set_len(2 * 1024 * 1024).unwrap();
-        let weird = "weird\"name.txt";
+        let weird = if cfg!(windows) {
+            "weird [name] #1.txt"
+        } else {
+            "weird\"name.txt"
+        };
         std::fs::write(dir.join(weird), "hello\n").unwrap();
 
         let snap = load(&repo).unwrap();

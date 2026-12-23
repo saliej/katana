@@ -451,6 +451,9 @@ pub struct RepoView {
     pub(crate) repo: Repo,
     pub(crate) snapshot: RepoSnapshot,
     pub(crate) loaded: bool,
+    stats_request: u64,
+    stats_requested: bool,
+    pub(crate) stats_loading: bool,
     pub(crate) loading: bool,
     /// The current load was asked for (initial load, Refresh): show it.
     /// Automatic refreshes (file watcher, timer) stay quiet.
@@ -559,6 +562,9 @@ impl RepoView {
             repo,
             snapshot,
             loaded: false,
+            stats_request: 0,
+            stats_requested: false,
+            stats_loading: false,
             loading: false,
             loading_visible: false,
             refresh_count: 0,
@@ -632,6 +638,7 @@ impl RepoView {
 
     pub fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
+        self.load_change_stats(cx);
         // Keep the sidebar highlight on the entry for what is shown.
         self.sidebar_selected = match (section, self.repo.kind) {
             (Section::History, _) => Some(SIDEBAR_HISTORY.to_string()),
@@ -653,6 +660,51 @@ impl RepoView {
     // ------------------------------------------------------------------
     // Loading / refreshing
     // ------------------------------------------------------------------
+
+    // Only Changes renders line counts. Each snapshot invalidates any
+    // outstanding counts, even if the same paths are still modified.
+    fn load_change_stats(&mut self, cx: &mut Context<Self>) {
+        if self.section != Section::Changes
+            || self.repo.kind != VcsKind::Git
+            || !self.loaded
+            || self.stats_requested
+        {
+            return;
+        }
+        self.stats_requested = true;
+        let staged = self.snapshot.files.iter().any(|f| f.staged);
+        let unstaged = self
+            .snapshot
+            .files
+            .iter()
+            .any(|f| f.unstaged && f.status != FileStatus::Untracked);
+        if !staged && !unstaged {
+            return;
+        }
+        let request = self.stats_request;
+        let path = self.repo.path.clone();
+        self.stats_loading = true;
+        cx.spawn(async move |this, cx| {
+            let (index, worktree) = cx
+                .background_spawn(async move {
+                    (
+                        staged.then(|| vcs::git::diff_numstat(&path, true)),
+                        unstaged.then(|| vcs::git::diff_numstat(&path, false)),
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if request == this.stats_request {
+                    this.stats_loading = false;
+                    this.snapshot.staged_stats = index.unwrap_or_default();
+                    this.snapshot.unstaged_stats = worktree.unwrap_or_default();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_with_reload(true, cx);
@@ -780,16 +832,33 @@ impl RepoView {
         // Only refreshes the user asked for show "Loading".
         self.loading_visible = force_reload;
         let repo = self.repo.clone();
+        let preview = !self.loaded && repo.kind == VcsKind::Git;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (result, state) = cx
-                .background_spawn(async move {
-                    // After loading, so the load's own writes (index
-                    // refresh, jj snapshot) are part of what was seen.
-                    let result = vcs::load(&repo);
-                    (result, crate::watcher::state_fingerprint(&repo))
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let job = cx.background_spawn(async move {
+                // After loading, so the load's own writes (index
+                // refresh, jj snapshot) are part of what was seen.
+                let result = if preview {
+                    vcs::git::load_with_preview(&repo, Some(tx))
+                } else {
+                    drop(tx);
+                    vcs::load(&repo)
+                };
+                (result, crate::watcher::state_fingerprint(&repo))
+            });
+            while let Some(commits) = rx.next().await {
+                this.update(cx, |this, cx| {
+                    if request_id == this.load_request && !this.loaded {
+                        this.snapshot.commits = commits;
+                        this.graph = diff::compute_graph(&this.snapshot.commits);
+                        this.recompute_filter(cx);
+                        cx.notify();
+                    }
                 })
-                .await;
+                .ok();
+            }
+            let (result, state) = job.await;
             this.update(cx, |this, cx| {
                 if this.load_request != request_id {
                     return;
@@ -805,6 +874,12 @@ impl RepoView {
                         this.apply_snapshot_inner(snapshot, force_reload, cx);
                     }
                     Err(err) => {
+                        if !this.loaded {
+                            this.selected_commit = None;
+                            this.snapshot.commits.clear();
+                            this.graph.clear();
+                            this.recompute_filter(cx);
+                        }
                         this.error = Some(err);
                         cx.notify();
                     }
@@ -821,7 +896,7 @@ impl RepoView {
 
     fn apply_snapshot_inner(
         &mut self,
-        snapshot: RepoSnapshot,
+        mut snapshot: RepoSnapshot,
         force_reload: bool,
         cx: &mut Context<Self>,
     ) {
@@ -839,9 +914,15 @@ impl RepoView {
             .and_then(|id| self.snapshot.commits.iter().find(|c| &c.id == id))
             .and_then(|commit| commit.change_id.clone());
 
+        // Keep displaying counts for unchanged paths while numstat refreshes.
+        snapshot.carry_change_stats(&mut self.snapshot);
         self.snapshot = snapshot;
         self.sidebar_cache.replace(None);
         self.loaded = true;
+        self.stats_request += 1;
+        self.stats_requested = false;
+        self.stats_loading = false;
+        self.load_change_stats(cx);
         self.graph = diff::compute_graph(&self.snapshot.commits);
         self.recompute_filter(cx);
 
@@ -1379,7 +1460,7 @@ impl RepoView {
 
     /// Load the selected commit's file tree when the Files tab needs it.
     fn ensure_commit_files(&mut self, cx: &mut Context<Self>) {
-        if cx.global::<Settings>().detail_tab != DetailTab::Files {
+        if !self.loaded || cx.global::<Settings>().detail_tab != DetailTab::Files {
             return;
         }
         let Some(commit_id) = self.selected_commit.clone() else {
@@ -1524,6 +1605,9 @@ impl RepoView {
             return;
         };
         self.select_commit(id.clone(), cx);
+        if !self.loaded {
+            return;
+        }
         let current_branch = self
             .snapshot
             .branches
@@ -1664,7 +1748,10 @@ impl RepoView {
         }
         self.selected_commit = Some(id);
         self.commit_detail = None;
-        self.load_commit_detail(cx);
+        // The live snapshot resolves preview selections after a rewrite.
+        if self.loaded {
+            self.load_commit_detail(cx);
+        }
         cx.notify();
     }
 
@@ -1820,6 +1907,10 @@ impl RepoView {
     }
 
     fn busy(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.loaded && self.loading {
+            self.emit_toast("Waiting for repository status".to_string(), false, cx);
+            return true;
+        }
         if self.operation.is_some() {
             self.emit_toast("Another operation is still running…".to_string(), true, cx);
             true

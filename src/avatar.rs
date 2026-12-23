@@ -54,7 +54,7 @@ impl Avatars {
         let network = network && std::env::var("KATANA_AVATARS").map_or(true, |v| v != "0");
         Self {
             network,
-            dir: cache_dir(),
+            dir: crate::settings::cache_dir().map(|dir| dir.join("avatars")),
             entries: HashMap::new(),
             queue: VecDeque::new(),
             in_flight: 0,
@@ -344,28 +344,6 @@ fn is_image(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0xff, 0xd8, 0xff])
         || bytes.starts_with(b"GIF8")
         || (bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
-}
-
-/// `<cache>/katana/avatars` (beside the config with `KATANA_CONFIG_DIR`).
-fn cache_dir() -> Option<PathBuf> {
-    if std::env::var_os("KATANA_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
-        return crate::settings::config_dir().map(|d| d.join("cache").join("avatars"));
-    }
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Katana").join("cache"))
-    } else {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        if cfg!(target_os = "macos") {
-            home.map(|h| h.join("Library/Caches/Katana"))
-        } else {
-            std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .or_else(|| home.map(|h| h.join(".cache")))
-                .map(|d| d.join("katana"))
-        }
-    };
-    base.map(|d| d.join("avatars"))
 }
 
 #[cfg(test)]

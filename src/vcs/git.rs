@@ -1,10 +1,20 @@
 //! Git backend: talks to the `git` CLI.
 
+mod startup;
+
 use std::collections::HashSet;
 use std::path::Path;
 
 use super::*;
 use crate::file_tree::{FileContent, MAX_VIEW_BYTES, classify};
+
+fn open_native(cwd: &Path) -> gix::Result<gix::Repository> {
+    gix::open::Options::default()
+        .bail_if_untrusted(true)
+        // Match status -uall before gix can disable the directory walk.
+        .cli_overrides(["status.showUntrackedFiles=all"])
+        .open(cwd)
+}
 
 fn git_str(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -53,6 +63,10 @@ struct StatusInfo {
 fn detect_in_progress(cwd: &Path) -> Option<InProgressKind> {
     let raw = git_str(cwd, &["rev-parse", "--absolute-git-dir"]).ok()?;
     let dir = std::path::PathBuf::from(raw.trim());
+    in_progress_at(&dir)
+}
+
+fn in_progress_at(dir: &Path) -> Option<InProgressKind> {
     if dir.join("rebase-apply/applying").exists() {
         Some(InProgressKind::Am)
     } else if dir.join("rebase-merge").is_dir() || dir.join("rebase-apply").is_dir() {
@@ -287,16 +301,10 @@ fn parse_refs(decoration: &str, local_branches: &HashSet<String>) -> Vec<RefLabe
     refs
 }
 
-/// The history. A repository without commits has none; any other failure
-/// is an error (not an empty history).
-fn load_commits(
-    cwd: &Path,
-    local_branches: &HashSet<String>,
-    unborn: bool,
-    problems: &mut Vec<String>,
-) -> Result<Vec<Commit>, String> {
-    const FORMAT: &str = "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1e";
-    let raw = match git_str(
+const LOG_FORMAT: &str = "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1e";
+
+fn read_history(cwd: &Path) -> Result<String, String> {
+    git_str(
         cwd,
         &[
             "--no-pager",
@@ -312,11 +320,20 @@ fn load_commits(
             "-n",
             "600",
             "--no-color",
-            FORMAT,
+            LOG_FORMAT,
         ],
-    ) {
+    )
+}
+
+fn resolve_history(
+    cwd: &Path,
+    raw: Result<String, String>,
+    unborn: bool,
+    problems: &mut Vec<String>,
+) -> Result<String, String> {
+    let raw = match raw {
         Ok(raw) => raw,
-        Err(_) if unborn => return Ok(Vec::new()),
+        Err(_) if unborn => return Ok(String::new()),
         Err(err) => {
             // One broken ref fails the whole walk: show HEAD's history and
             // say what is missing.
@@ -330,7 +347,7 @@ fn load_commits(
                     "-n",
                     "600",
                     "--no-color",
-                    FORMAT,
+                    LOG_FORMAT,
                 ],
             )
             .map_err(|_| format!("Could not read the history: {err}"))?;
@@ -342,7 +359,96 @@ fn load_commits(
         }
     };
 
-    Ok(parse_log_records(&raw, local_branches))
+    Ok(raw)
+}
+
+// Only the log is cached. Rebuild decorations from live branches and never
+// use cached status, selection or working-tree data for operations.
+const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
+
+fn history_path(cwd: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let (dir, _) = crate::watcher::git_dirs(cwd)?;
+    let mut key = Sha256::new();
+    key.update(cwd.as_os_str().as_encoded_bytes());
+    key.update([0]);
+    key.update(dir.as_os_str().as_encoded_bytes());
+    if let Ok(created) = dir.metadata().ok()?.created() {
+        key.update(
+            created
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos()
+                .to_le_bytes(),
+        );
+    }
+    let name: String = key.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    #[cfg(not(test))]
+    let base = crate::settings::cache_dir()?.join("history");
+    // Unit tests use disposable repositories and must not populate the user's cache.
+    #[cfg(test)]
+    let base = dir.join("katana-test-history");
+    Some(base.join(format!("{name}.log")))
+}
+
+const HISTORY_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+fn prune_history(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let (target, ttl) = match crate::settings::atomic_target(name) {
+            Some(target) => (target, crate::settings::TEMP_TTL),
+            None => (name, HISTORY_TTL),
+        };
+        let Some(key) = target.strip_suffix(".log") else {
+            continue;
+        };
+        if key.len() == 64
+            && key.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|age| age >= ttl)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn cached_history(path: &Path) -> Option<String> {
+    let mut raw = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    if file
+        .metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .is_ok_and(|age| age >= HISTORY_TTL)
+    {
+        return None;
+    }
+    file.take(MAX_HISTORY_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_HISTORY_BYTES || !raw.ends_with('\x1e') {
+        return None;
+    }
+    Some(raw)
+}
+
+fn preview_commits(raw: &str) -> Vec<Commit> {
+    let mut commits = parse_log_records(raw, &HashSet::new());
+    commits
+        .retain(|c| matches!(c.id.len(), 40 | 64) && c.id.bytes().all(|b| b.is_ascii_hexdigit()));
+    for commit in &mut commits {
+        commit.refs.clear();
+    }
+    commits
 }
 
 fn parse_log_records(raw: &str, local_branches: &HashSet<String>) -> Vec<Commit> {
@@ -515,23 +621,115 @@ fn listed<T>(problems: &mut Vec<String>, what: &str, result: Result<Vec<T>, Stri
     })
 }
 
-pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
-    let cwd = &repo.path;
-    let status = read_status(cwd)?;
+struct SnapshotData {
+    raw: String,
+    status: StatusInfo,
+    in_progress: Option<InProgressKind>,
+    branches: Vec<Branch>,
+    tags: Vec<String>,
+    stashes: Vec<Stash>,
+    remotes: Vec<RemoteInfo>,
+    problems: Vec<String>,
+}
+
+fn read_cli(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData, String> {
+    // Start history immediately. Keep the other reads in three small groups
+    // so opening several tabs does not spawn a process per field at once.
+    let (raw, (status, in_progress), branches, (tags, stashes), remotes) =
+        std::thread::scope(|scope| {
+            let status = scope.spawn(|| (read_status(cwd), detect_in_progress(cwd)));
+            let branches = scope.spawn(|| load_branches(cwd));
+            let lists = scope.spawn(|| (load_tags(cwd), load_stashes(cwd)));
+            let raw = read_history(cwd);
+            if let Ok(log) = &raw {
+                publish(log);
+            }
+            let remotes = load_remotes(cwd);
+            (
+                raw,
+                status.join().unwrap(),
+                branches.join().unwrap(),
+                lists.join().unwrap(),
+                remotes,
+            )
+        });
+    let status = status?;
     // Lists that fail to load are reported in the status note, not shown
     // as empty without explanation.
     let mut problems: Vec<String> = Vec::new();
-    let branches = listed(&mut problems, "branches", load_branches(cwd));
+    let branches = listed(&mut problems, "branches", branches);
+    let raw = resolve_history(cwd, raw, status.oid.is_none(), &mut problems)?;
+    let tags = listed(&mut problems, "tags", tags);
+    let stashes = listed(&mut problems, "stashes", stashes);
+    Ok(SnapshotData {
+        raw,
+        status,
+        in_progress,
+        branches,
+        tags,
+        stashes,
+        remotes,
+        problems,
+    })
+}
+
+pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
+    load_with_preview(repo, None)
+}
+
+pub fn load_with_preview(
+    repo: &Repo,
+    preview: Option<futures::channel::mpsc::UnboundedSender<Vec<Commit>>>,
+) -> Result<RepoSnapshot, String> {
+    let cwd = &repo.path;
+    let cache = history_path(cwd);
+    let opening = preview.is_some();
+    let cached = cache.as_deref().and_then(cached_history);
+    if let (Some(tx), Some(raw)) = (&preview, &cached) {
+        let _ = tx.unbounded_send(preview_commits(raw));
+    }
+
+    let publish = |raw: &str| {
+        if let Some(tx) = &preview
+            && cached.as_deref() != Some(raw)
+        {
+            let _ = tx.unbounded_send(preview_commits(raw));
+        }
+    };
+    let SnapshotData {
+        raw,
+        status,
+        in_progress,
+        branches,
+        tags,
+        stashes,
+        remotes,
+        problems,
+    } = if opening {
+        startup::read(cwd, &publish).or_else(|_| read_cli(cwd, &publish))?
+    } else {
+        read_cli(cwd, &publish)?
+    };
     let local_branches: HashSet<String> = branches
         .iter()
         .filter(|b| !b.is_remote)
         .map(|b| b.name.clone())
         .collect();
-    let commits = load_commits(cwd, &local_branches, status.oid.is_none(), &mut problems)?;
-    let tags = listed(&mut problems, "tags", load_tags(cwd));
-    let stashes = listed(&mut problems, "stashes", load_stashes(cwd));
-    let remotes = load_remotes(cwd);
-
+    let commits = parse_log_records(&raw, &local_branches);
+    if let Some(path) = cache {
+        if raw.is_empty() || raw.len() as u64 > MAX_HISTORY_BYTES {
+            let _ = std::fs::remove_file(&path);
+        } else if cached.as_ref() != Some(&raw) {
+            let _ = crate::settings::write_atomic(&path, raw.as_bytes());
+        } else if opening && let Ok(file) = std::fs::File::options().write(true).open(&path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+        if opening && let Some(dir) = path.parent() {
+            // Sweep once per app launch, after publishing the history preview.
+            static PRUNE: std::sync::Once = std::sync::Once::new();
+            PRUNE.call_once(|| prune_history(dir));
+        }
+    }
     let head_label = if status.detached {
         match &status.oid {
             Some(oid) => format!("detached @ {}", oid.chars().take(7).collect::<String>()),
@@ -545,7 +743,6 @@ pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
         "(unknown)".to_string()
     };
 
-    let in_progress = detect_in_progress(cwd);
     let conflicts = status
         .files
         .iter()
@@ -581,13 +778,13 @@ pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
         remotes,
         status_note,
         in_progress,
-        staged_stats: diff_numstat(cwd, true),
-        unstaged_stats: diff_numstat(cwd, false),
+        staged_stats: Default::default(),
+        unstaged_stats: Default::default(),
     })
 }
 
 /// Per-path line counts of the index (`staged`) or working-tree changes.
-fn diff_numstat(cwd: &Path, staged: bool) -> std::collections::HashMap<String, LineStats> {
+pub fn diff_numstat(cwd: &Path, staged: bool) -> std::collections::HashMap<String, LineStats> {
     let mut args = vec!["--numstat", "-z", "--no-color"];
     if staged {
         args.insert(0, "--cached");
@@ -713,6 +910,16 @@ pub fn file_at(repo: &Repo, rev: &str, path: &str) -> Result<FileContent, String
 }
 
 pub fn commit_message(repo: &Repo, commit: &Commit) -> Result<String, String> {
+    // Leave transcoding and unsupported object formats to Git.
+    if let Ok(db) = open_native(&repo.path)
+        && let Ok(id) = gix::ObjectId::from_hex(commit.id.as_bytes())
+        && let Ok(object) = db.find_commit(id)
+        && let Ok(decoded) = object.decode()
+        && decoded.encoding.is_none()
+        && let Ok(message) = std::str::from_utf8(decoded.message)
+    {
+        return Ok(message.to_owned());
+    }
     git_str(
         &repo.path,
         &[
@@ -1308,6 +1515,53 @@ fn unstage_all(cwd: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_only_removes_expired_history_files() {
+        let dir = std::env::temp_dir().join(format!("katana-prune-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join(format!("{}.log", "a".repeat(64)));
+        let fresh = dir.join(format!("{}.log", "b".repeat(64)));
+        let unrelated = dir.join("other.log");
+        let orphan = fresh.with_added_extension("0123456789abcdef.tmp");
+        let active = fresh.with_added_extension("abcdef0123456789.tmp");
+        std::fs::write(&active, "writing").unwrap();
+        for path in [&old, &unrelated, &fresh, &orphan] {
+            std::fs::write(path, "record\x1e").unwrap();
+            if path != &fresh {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - HISTORY_TTL - Duration::from_secs(60),
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(cached_history(&old).is_none());
+        prune_history(&dir);
+        assert!(!old.exists());
+        assert!(!orphan.exists());
+        std::fs::remove_file(active).unwrap();
+        assert!(cached_history(&fresh).is_some());
+        std::fs::remove_file(unrelated).unwrap();
+        std::fs::remove_file(fresh).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_only_shows_valid_commit_ids_and_omits_unverified_refs() {
+        let id = "a".repeat(40);
+        let raw =
+            format!("{id}\x1f\x1fAlice\x1fa@example.org\x1f123\x1fSubject\x1fHEAD -> main\x1e");
+        let preview = preview_commits(&raw);
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].summary, "Subject");
+        assert!(preview[0].refs.is_empty());
+        assert!(preview_commits(&raw.replace(&id, "--bad")).is_empty());
+        assert!(parse_log_records(&raw, &HashSet::new())[0].refs[0].is_head);
+    }
 
     #[test]
     fn parses_porcelain_v2_status_entries_and_branch_metadata() {

@@ -35,8 +35,6 @@ struct Server {
     addr: String,
     secret: String,
     exe: PathBuf,
-    /// The user configured `core.askPass` (git config): leave git's to it.
-    git_askpass_configured: bool,
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
@@ -175,26 +173,26 @@ pub fn start() -> Option<UnboundedReceiver<AskpassEvent>> {
             }
         })
         .ok()?;
-    let git_askpass_configured = crate::vcs::command_output(
-        &std::env::temp_dir(),
-        "git",
-        &[
-            "config".to_string(),
-            "--get".to_string(),
-            "core.askPass".to_string(),
-        ],
-    )
-    .is_ok_and(|value| !value.trim().is_empty());
-    SERVER
-        .set(Server {
-            addr,
-            secret,
-            exe,
-            git_askpass_configured,
-        })
-        .ok()?;
+    SERVER.set(Server { addr, secret, exe }).ok()?;
     Some(rx)
 }
+
+// Check the effective setting once on the first background command.
+// Suppress askpass on the probe itself to avoid recursive initialization.
+static GIT_ASKPASS_CONFIGURED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    without_prompts(|| {
+        crate::vcs::command_output(
+            &std::env::temp_dir(),
+            "git",
+            &[
+                "config".to_string(),
+                "--get".to_string(),
+                "core.askPass".to_string(),
+            ],
+        )
+        .is_ok_and(|value| !value.trim().is_empty())
+    })
+});
 
 /// Point git and ssh in a child process at Katana's prompt. A user's own
 /// `GIT_ASKPASS`/`SSH_ASKPASS` (or git's `core.askPass` setting) is kept.
@@ -207,7 +205,7 @@ pub fn configure(cmd: &mut std::process::Command) {
     }
     cmd.env(ADDR_ENV, &server.addr)
         .env(SECRET_ENV, &server.secret);
-    if std::env::var_os("GIT_ASKPASS").is_none() && !server.git_askpass_configured {
+    if std::env::var_os("GIT_ASKPASS").is_none() && !*GIT_ASKPASS_CONFIGURED {
         cmd.env("GIT_ASKPASS", &server.exe);
     }
     if std::env::var_os("SSH_ASKPASS").is_none() {

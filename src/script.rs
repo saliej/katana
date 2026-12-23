@@ -236,6 +236,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && !view.loading
                 && view.operation.is_none()
                 && !view.detail_loading
+                && !view.stats_loading
                 && !view.file_diff_loading
                 && !view.file_diff_checking
                 && view

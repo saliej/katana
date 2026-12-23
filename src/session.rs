@@ -28,6 +28,7 @@ impl Session {
         let Some(path) = session_path() else {
             return Self::default();
         };
+        crate::settings::prune_write_temps(&path);
         match std::fs::read_to_string(&path) {
             Ok(text) => Self::from_json(&text).unwrap_or_else(|err| {
                 eprintln!("katana: ignoring {}: {err}", path.display());
@@ -136,15 +137,19 @@ mod tests {
 
     #[test]
     fn round_trips_and_validates() {
+        let root = std::env::current_dir().unwrap();
         let session = Session {
-            repos: vec![PathBuf::from("/src/a"), PathBuf::from("/src/b")],
+            repos: vec![root.join("a"), root.join("b")],
             active: 1,
         };
         assert_eq!(Session::from_json(&session.to_json()).unwrap(), session);
-        let bad_active = Session::from_json(r#"{"open_repos":["/src/a"],"active":5}"#).unwrap();
-        assert_eq!(bad_active.active, 0);
-        let relative = Session::from_json(r#"{"open_repos":["rel","/abs"]}"#).unwrap();
-        assert_eq!(relative.repos, vec![PathBuf::from("/abs")]);
+        let bad = json!({"open_repos": session.repos, "active": 5});
+        assert_eq!(Session::from_json(&bad.to_string()).unwrap().active, 0);
+        let mixed = json!({"open_repos": ["rel", root]});
+        assert_eq!(
+            Session::from_json(&mixed.to_string()).unwrap().repos,
+            vec![root]
+        );
         assert!(Session::from_json("{}").is_err());
         assert!(Session::from_json("nope").is_err());
     }

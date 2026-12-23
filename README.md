@@ -1,9 +1,8 @@
 # katana
 
 A fast, modern **Git & Jujutsu (jj) client** built in Rust with
-[GPUI](https://gpui.rs). Katana drives the real `git` and `jj` command line
-tools, so it works with every repository feature those tools support —
-including colocated jj/git repositories, Git hooks, and jj's operation log.
+[GPUI](https://gpui.rs). Katana uses `gix` for the initial Git snapshot and the installed
+`git` and `jj` tools for writes, patches, and Jujutsu operations.
 
 ```
 ┌ katana ─[● repo-a ×][● repo-b ×][+]────────── Commands · Ctrl+P ──┐
@@ -386,6 +385,32 @@ the active tab. Repositories that no longer exist are skipped with a notice.
 Script and control mode (`--script`, `--control`) neither restore nor save
 the session.
 
+### Git startup and history cache
+
+Opening a Git tab uses `gix` to read history, branches, tags, stashes, remotes
+and working tree status in process. The history walk preserves Git's date
+order and falls back to `git log` if it needs to visit more than 4,096 commits
+to produce the first 600 rows. Git handles complex status queries such as
+conflicts and renames. Shallow repositories and unsupported layouts fall back
+to the CLI loader. Refreshes and snapshots after writes still use Git.
+Both paths list individual untracked files, matching `git status -uall` even
+if `status.showUntrackedFiles` is set to `no`.
+
+When a Git tab opens, Katana shows the last known commits while Git reads
+the current history and repository status. Branch labels and tags appear
+once the live data arrives. File line counts load when you open Changes.
+
+Each worktree caches up to 600 commit summaries (4 MiB maximum), including
+author names, emails, timestamps, commit IDs and ref names. The cache is
+stored in `%LOCALAPPDATA%\Katana\cache\history` on Windows,
+`$XDG_CACHE_HOME/katana/history` (default `~/.cache/katana/history`) on Linux
+and `~/Library/Caches/Katana/history` on macOS. With `KATANA_CONFIG_DIR` set,
+it lives in `cache/history` under that directory. You can delete this folder
+with Katana closed to clear all history previews. Katana also removes
+previews unused for 30 days when it next opens a Git repository. When reading
+settings, session data, or history, Katana cleans up temporary files from
+interrupted writes after 24 hours.
+
 ### Versioning
 
 Katana is in beta: the Cargo version is a pre-release (`0.1.0-beta.1`). Each
@@ -478,7 +503,7 @@ src/
   script.rs         scriptable UI control (`--script` / `--control`)
   diff.rs           unified diff parser + commit graph lane layout
   ui/               text editor entity, styled inputs, embedded icon set
-  vcs/              Git and Jujutsu backends (CLI-backed), models, ops
+  vcs/              Git (gix and CLI) and Jujutsu (CLI) backends, models, ops
   theme.rs          color palette (Ink, Paper, Vermilion, Guard)
   settings.rs       persisted preferences (settings.json)
   context_menu.rs   commit right-click menu definition (shared with scripts)
