@@ -90,6 +90,12 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   (with confirmation), unified staging badges.
 - Jujutsu: working-copy changes with **Restore**; commit composer supports
   **Commit**, **Describe**, **New**, **Squash**, **Undo**.
+- Jujutsu on any change (commit menu): **Squash > Into Parent**,
+  **Squash > Into...** (a bookmark, change id or revset; descriptions are
+  combined), **Split...** / **Squash > Choose Files...** (tick files, then
+  **Split Off** into a new change before it, with its own description, or
+  **Squash Into Parent**), and **Absorb Into Ancestors** (`jj absorb`: each
+  line change goes to the ancestor that last touched that line).
 - Commit message composer with multi-line textarea, `Ctrl+Enter` commit and
   an **Amend last commit** toggle (Git).
 - Per-file diff view for the selected change with staged/unstaged indication.

@@ -425,6 +425,30 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
             }
             ok(json!(rest))
         }
+        "files-toggle" | "files-split" | "files-squash" => {
+            // The jj split/squash file dialog: `files-toggle <path>`,
+            // `files-split [description]`, `files-squash`.
+            let Some(Overlay::Files(dialog)) = app.overlay.clone() else {
+                return err("no file dialog is open");
+            };
+            match cmd {
+                "files-toggle" => {
+                    let Some(index) = dialog.files.iter().position(|p| p == rest.trim()) else {
+                        return err(format!("no file {rest} in the dialog"));
+                    };
+                    app.toggle_file_choice(index, cx);
+                }
+                "files-split" => {
+                    if !rest.is_empty() {
+                        let text = unescape(rest);
+                        dialog.message.update(cx, |ed, cx| ed.set_text(text, cx));
+                    }
+                    app.submit_files(true, cx);
+                }
+                _ => app.submit_files(false, cx),
+            }
+            ok(json!(rest))
+        }
         "sidebar-filter" => {
             let Some(view) = active else {
                 return err("no active repository");
@@ -1337,6 +1361,7 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
         "dialog-submit" => {
             match app.overlay.clone() {
                 Some(Overlay::Palette) => app.palette_run_selected(cx),
+                Some(Overlay::Files(_)) => app.submit_files(true, cx),
                 Some(Overlay::OpenRepo(dialog)) => {
                     if !rest.is_empty() {
                         let text = unescape(rest);
@@ -1738,6 +1763,12 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
             "confirm_label": dialog.confirm_label,
         }),
         Some(Overlay::Help) => json!({ "type": "help" }),
+        Some(Overlay::Files(dialog)) => json!({
+            "type": "files",
+            "rev": dialog.rev,
+            "files": dialog.files,
+            "checked": dialog.checked,
+        }),
         Some(Overlay::AddRemote(dialog)) => json!({
             "type": "add_remote",
             "name": dialog.name_input.read(cx).text(),

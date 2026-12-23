@@ -545,6 +545,23 @@ pub enum JjOp {
     NewChild(String),
     GitFetch,
     GitPush,
+    /// Move changes from `from` into `into` (its parent when None), all of
+    /// them or only `paths`. jj combines the descriptions.
+    SquashInto {
+        from: String,
+        into: Option<String>,
+        paths: Vec<String>,
+    },
+    /// Split `paths` of change `rev` off into a new change before it, with
+    /// `message`; the rest keeps the original description.
+    Split {
+        rev: String,
+        message: String,
+        paths: Vec<String>,
+    },
+    /// Move each line change of `from` into the ancestor that last touched
+    /// that line (`jj absorb`).
+    Absorb(String),
 }
 
 /// A repository operation. Shared operations are implemented by both

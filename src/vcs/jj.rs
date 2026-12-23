@@ -401,6 +401,18 @@ fn exact_file(path: &str) -> String {
     )
 }
 
+/// The paths a change modifies (snapshotting first, so `@` is current).
+pub fn changed_paths(repo: &Repo, rev: &str) -> Result<Vec<String>, String> {
+    validate_rev(rev)?;
+    let out = jj_str(&repo.path, &["diff", "-r", rev.trim(), "--name-only"])?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 pub fn commit_files(repo: &Repo, rev: &str) -> Result<Vec<String>, String> {
     let out = jj_read(&repo.path, &["file", "list", "-r", rev])?;
     Ok(out
@@ -660,6 +672,56 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
             jj_str(cwd, &["bookmark", "delete", name.trim()])
         }
         JjOp::GitFetch => jj_combined(cwd, &["git", "fetch"]),
+        JjOp::SquashInto { from, into, paths } => {
+            validate_rev(from)?;
+            let mut args: Vec<String> = vec!["squash".to_string()];
+            match into {
+                Some(into) => {
+                    validate_rev(into)?;
+                    args.extend([
+                        "--from".into(),
+                        from.trim().into(),
+                        "--into".into(),
+                        into.trim().into(),
+                    ]);
+                }
+                None => args.extend(["-r".into(), from.trim().into()]),
+            }
+            if !paths.is_empty() {
+                args.push("--".to_string());
+                args.extend(paths.iter().map(|p| exact_file(p)));
+            }
+            let mut full = vec!["--color=never".to_string()];
+            full.extend(args);
+            combined_output(cwd, "jj", &full)
+        }
+        JjOp::Split {
+            rev,
+            message,
+            paths,
+        } => {
+            validate_rev(rev)?;
+            if paths.is_empty() {
+                return Err("Choose the files to split off".to_string());
+            }
+            if message.trim().is_empty() {
+                return Err("Describe the part split off".to_string());
+            }
+            let mut args: Vec<String> = vec![
+                "--color=never".to_string(),
+                "split".to_string(),
+                "-r".to_string(),
+                rev.trim().to_string(),
+                format!("--message={}", message.trim_end()),
+                "--".to_string(),
+            ];
+            args.extend(paths.iter().map(|p| exact_file(p)));
+            combined_output(cwd, "jj", &args)
+        }
+        JjOp::Absorb(from) => {
+            validate_rev(from)?;
+            jj_combined(cwd, &["absorb", "--from", from.trim()])
+        }
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),
     }
 }

@@ -420,6 +420,10 @@ pub enum PromptKind {
         tab: Entity<RepoView>,
         branch: String,
     },
+    SquashInto {
+        tab: Entity<RepoView>,
+        rev: String,
+    },
     Init {
         vcs: VcsKind,
     },
@@ -443,6 +447,12 @@ pub enum RepoEvent {
     Prompt(PromptDialog),
     /// Open the Add Remote dialog for this tab.
     AddRemote(Entity<RepoView>),
+    /// Open the dialog choosing files of a jj change to split or squash.
+    ChooseFiles {
+        tab: Entity<RepoView>,
+        rev: String,
+        files: Vec<String>,
+    },
 }
 
 impl EventEmitter<RepoEvent> for RepoView {}
@@ -1629,6 +1639,7 @@ impl RepoView {
                 kind: self.repo.kind,
                 current_branch: current_branch.as_deref(),
                 head_id: head_id.as_deref(),
+                divergent: &self.divergent_changes(),
             },
         );
         self.context_menu = Some(ContextMenuState {
@@ -1738,6 +1749,14 @@ impl RepoView {
             MenuAction::RequestClearStashes => self.request_clear_stashes(cx),
             MenuAction::ShowOperations => self.set_section(Section::Stashes, cx),
             MenuAction::JjUndo => self.jj_undo(cx),
+            MenuAction::JjSquashIntoParent(rev) => {
+                self.jj_squash_into(rev, None, Vec::new(), cx);
+            }
+            MenuAction::JjSquashInto(rev) => self.prompt_squash_into(rev, cx),
+            MenuAction::JjChooseFiles(rev) => self.request_choose_files(rev, cx),
+            MenuAction::JjAbsorb(rev) => {
+                self.run_op("Absorb", Op::Jj(JjOp::Absorb(rev)), false, cx);
+            }
         }
         cx.notify();
     }
@@ -2045,6 +2064,119 @@ impl RepoView {
             return;
         }
         self.run_op("Describe", Op::Jj(JjOp::Describe(message)), true, cx);
+    }
+
+    /// jj: change ids shared by several visible commits (divergent).
+    pub(crate) fn divergent_changes(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut divergent = Vec::new();
+        for change in self
+            .snapshot
+            .commits
+            .iter()
+            .filter_map(|c| c.change_id.as_ref())
+        {
+            if !seen.insert(change) && !divergent.contains(change) {
+                divergent.push(change.clone());
+            }
+        }
+        divergent
+    }
+
+    /// Returns false (with a toast) when nothing was started.
+    pub fn jj_squash_into(
+        &mut self,
+        from: String,
+        into: Option<String>,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let into = into.map(|i| i.trim().to_string());
+        if into.as_deref() == Some("") {
+            self.emit_toast("Enter which change to squash into".to_string(), true, cx);
+            return false;
+        }
+        if self.busy(cx) {
+            return false;
+        }
+        self.run_op(
+            "Squash",
+            Op::Jj(JjOp::SquashInto { from, into, paths }),
+            false,
+            cx,
+        );
+        true
+    }
+
+    pub fn jj_split(
+        &mut self,
+        rev: String,
+        message: String,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            self.emit_toast("Tick the files to split off".to_string(), true, cx);
+            return false;
+        }
+        if message.trim().is_empty() {
+            self.emit_toast("Describe the part you split off".to_string(), true, cx);
+            return false;
+        }
+        if self.busy(cx) {
+            return false;
+        }
+        self.run_op(
+            "Split",
+            Op::Jj(JjOp::Split {
+                rev,
+                message,
+                paths,
+            }),
+            false,
+            cx,
+        );
+        true
+    }
+
+    fn prompt_squash_into(&mut self, rev: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| Editor::new("bookmark, change id or revset", false, cx));
+        let short: String = rev.chars().take(8).collect();
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Squash into".to_string(),
+            description: format!(
+                "Move all of {short}'s changes into (a bookmark, change id or revset); the descriptions are combined:"
+            ),
+            confirm_label: "Squash".to_string(),
+            input,
+            kind: PromptKind::SquashInto { tab, rev },
+        }));
+    }
+
+    /// Load the files a change modifies, then open the dialog to split
+    /// some off or squash them into the parent.
+    fn request_choose_files(&mut self, rev: String, cx: &mut Context<Self>) {
+        let repo = self.repo.clone();
+        let query = rev.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_spawn(async move { vcs::jj::changed_paths(&repo, &query) })
+                .await;
+            this.update(cx, |this, cx| match files {
+                Ok(files) if files.is_empty() => {
+                    this.emit_toast("That change has no file changes".to_string(), true, cx)
+                }
+                Ok(files) => cx.emit(RepoEvent::ChooseFiles {
+                    tab: cx.entity(),
+                    rev,
+                    files,
+                }),
+                Err(err) => this.emit_toast(err, true, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn jj_new(&mut self, cx: &mut Context<Self>) {

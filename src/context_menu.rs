@@ -39,6 +39,14 @@ pub enum MenuAction {
         id: String,
         label: String,
     },
+    /// jj: squash a change into its parent.
+    JjSquashIntoParent(String),
+    /// jj: ask which change to squash into.
+    JjSquashInto(String),
+    /// jj: choose files of a change to split off or squash.
+    JjChooseFiles(String),
+    /// jj: move line changes into the ancestors that last touched them.
+    JjAbsorb(String),
     // Sidebar items.
     NewBranch,
     FetchRemote(String),
@@ -129,12 +137,24 @@ pub struct MenuContext<'a> {
     pub current_branch: Option<&'a str>,
     /// The commit HEAD points at (git) or the working-copy commit (jj).
     pub head_id: Option<&'a str>,
+    /// jj: change ids shared by several visible commits (divergent), which
+    /// jj refuses as revisions: those commits are named by commit id.
+    pub divergent: &'a [String],
+}
+
+/// jj: how to name `commit` in a command: its change id (which follows
+/// rewrites), or its commit id when the change id is divergent.
+fn jj_rev(commit: &Commit, divergent: &[String]) -> String {
+    match &commit.change_id {
+        Some(change) if !divergent.contains(change) => change.clone(),
+        _ => commit.id.clone(),
+    }
 }
 
 pub fn commit_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     match ctx.kind {
         VcsKind::Git => git_menu(commit, ctx),
-        VcsKind::Jj => jj_menu(commit),
+        VcsKind::Jj => jj_menu(commit, ctx),
     }
 }
 
@@ -487,7 +507,7 @@ fn git_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     entries
 }
 
-fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
+fn jj_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     for r in &commit.refs {
         let name = r.name.clone();
@@ -560,6 +580,27 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
     entries.push(MenuEntry::item(
         "Duplicate",
         MenuAction::JjDuplicate(id.clone()),
+    ));
+    entries.push(MenuEntry::Separator);
+    let change = jj_rev(commit, ctx.divergent);
+    entries.push(MenuEntry::submenu(
+        "Squash",
+        vec![
+            MenuEntry::item(
+                "Into Parent",
+                MenuAction::JjSquashIntoParent(change.clone()),
+            ),
+            MenuEntry::item("Into...", MenuAction::JjSquashInto(change.clone())),
+            MenuEntry::item("Choose Files...", MenuAction::JjChooseFiles(change.clone())),
+        ],
+    ));
+    entries.push(MenuEntry::item(
+        "Split...",
+        MenuAction::JjChooseFiles(change.clone()),
+    ));
+    entries.push(MenuEntry::item(
+        "Absorb Into Ancestors",
+        MenuAction::JjAbsorb(change),
     ));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(
@@ -660,6 +701,7 @@ mod tests {
             ],
         );
         let ctx = MenuContext {
+            divergent: &[],
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("ffff"),
@@ -710,6 +752,7 @@ mod tests {
         head_ref.is_head = true;
         let c = commit("abc", vec![head_ref]);
         let ctx = MenuContext {
+            divergent: &[],
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("abc"),
@@ -722,6 +765,7 @@ mod tests {
 
         // Detached HEAD: actions name HEAD.
         let ctx = MenuContext {
+            divergent: &[],
             kind: VcsKind::Git,
             current_branch: None,
             head_id: None,
@@ -786,6 +830,7 @@ mod tests {
         let mut c = commit("abc", vec![label("trunk", RefKind::Bookmark)]);
         c.change_id = Some("qpvuntsm".to_string());
         let ctx = MenuContext {
+            divergent: &[],
             kind: VcsKind::Jj,
             current_branch: None,
             head_id: None,

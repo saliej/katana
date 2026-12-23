@@ -2437,3 +2437,173 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+fn jj_available() -> bool {
+    Command::new("jj")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Run jj in `dir` with an isolated config and a fixed identity.
+fn run_jj(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("jj")
+        .current_dir(dir)
+        .args(args)
+        .env("JJ_CONFIG", empty_config_path())
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .output()
+        .expect("run jj");
+    assert!(
+        out.status.success(),
+        "jj {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn scripted_ui_jj_splits_squashes_and_absorbs() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let repo = temp_dir("jj-squash");
+    run_jj(&repo, &["git", "init"]);
+    std::fs::write(repo.join("f.txt"), "1\n2\n3\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Root work"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Two files"]);
+
+    let mut child = katana_cmd()
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    // `summary | files` for every visible change, newest first.
+    let shape = || {
+        run_jj(
+            &repo,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                "::@ & ~root()",
+                "-T",
+                "description.first_line() ++ \" | \" ++ self.diff().files().map(|f| f.path()).join(\",\") ++ \"\\n\"",
+            ],
+        )
+    };
+    let id_of = |send: &mut dyn FnMut(&str) -> Value, summary: &str| {
+        send("state")["tabs"][0]["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["summary"] == summary)
+            .unwrap_or_else(|| panic!("no {summary}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let open_files = |send: &mut dyn FnMut(&str) -> Value, id: &str, item: &str| {
+        send(&format!("context-menu {id}"));
+        send(&format!("menu-run {item}"));
+        let started = Instant::now();
+        while send("state")["overlay"]["type"] != "files" {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "no files dialog"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    send("wait");
+    // Split a.txt off "Two files".
+    let two = id_of(&mut send, "Two files");
+    open_files(&mut send, &two, "Split...");
+    assert_eq!(
+        send("state")["overlay"]["files"],
+        serde_json::json!(["a.txt", "b.txt"])
+    );
+    send("files-toggle a.txt");
+    send("files-split Just a");
+    send("wait");
+    let log = shape();
+    assert!(
+        log.contains("Two files | b.txt\nJust a | a.txt\nRoot work | f.txt"),
+        "{log}"
+    );
+
+    // Squash b.txt into the parent ("Just a"); "Two files" empties and goes.
+    let two = id_of(&mut send, "Two files");
+    open_files(&mut send, &two, "Squash > Choose Files...");
+    send("files-toggle b.txt");
+    send("files-squash");
+    send("wait");
+    let log = shape();
+    assert!(log.contains("| a.txt,b.txt"), "{log}");
+    assert!(!log.contains("Two files | b.txt"), "{log}");
+
+    // Squash Into...: a new change into "Root work".
+    std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Cee"]);
+    send("refresh");
+    send("wait");
+    let cee = id_of(&mut send, "Cee");
+    send(&format!("context-menu {cee}"));
+    send("menu-run Squash > Into...");
+    let root_change = send("state")["tabs"][0]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["summary"] == "Root work")
+        .unwrap()["change_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(&format!("dialog-submit {root_change}"));
+    send("wait");
+    let log = shape();
+    assert!(
+        log.contains("| c.txt,f.txt") || log.contains("| f.txt,c.txt"),
+        "{log}"
+    );
+
+    // Absorb: a line edit in the working copy goes to "Root work", which
+    // wrote that line.
+    std::fs::write(repo.join("f.txt"), "1\nTWO\n3\n").unwrap();
+    send("refresh");
+    send("wait");
+    let working = send("state")["tabs"][0]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["is_working_copy"] == true)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(&format!("context-menu {working}"));
+    send("menu-run Absorb Into Ancestors");
+    send("wait");
+    let root_f = run_jj(&repo, &["file", "show", "-r", &root_change, "f.txt"]);
+    assert_eq!(root_f, "1\nTWO\n3\n", "{}", send("state")["toasts"]);
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}
