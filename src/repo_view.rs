@@ -394,13 +394,35 @@ pub struct ConfirmDialog {
 
 #[derive(Clone)]
 pub enum PromptKind {
-    NewBranch { tab: Entity<RepoView> },
-    NewBookmark { tab: Entity<RepoView>, rev: String },
-    StashPush { tab: Entity<RepoView> },
-    BranchAt { tab: Entity<RepoView>, rev: String },
-    NewTag { tab: Entity<RepoView>, rev: String },
-    SavePatch { tab: Entity<RepoView>, rev: String },
-    Init { vcs: VcsKind },
+    NewBranch {
+        tab: Entity<RepoView>,
+    },
+    NewBookmark {
+        tab: Entity<RepoView>,
+        rev: String,
+    },
+    StashPush {
+        tab: Entity<RepoView>,
+    },
+    BranchAt {
+        tab: Entity<RepoView>,
+        rev: String,
+    },
+    NewTag {
+        tab: Entity<RepoView>,
+        rev: String,
+    },
+    SavePatch {
+        tab: Entity<RepoView>,
+        rev: String,
+    },
+    PushUpstream {
+        tab: Entity<RepoView>,
+        branch: String,
+    },
+    Init {
+        vcs: VcsKind,
+    },
 }
 
 #[derive(Clone)]
@@ -1860,8 +1882,9 @@ impl RepoView {
                         }
                     }
                     Err(err) => {
+                        // Reported by the toast; the status bar's error is
+                        // for a repository that cannot be read.
                         crate::askpass::note_failure(&err);
-                        this.error = Some(err.clone());
                         this.emit_toast(truncate_output(&err), true, cx);
                         if let Ok(snapshot) = snapshot {
                             this.apply_snapshot(snapshot, cx);
@@ -2028,7 +2051,22 @@ impl RepoView {
 
     pub fn push(&mut self, cx: &mut Context<Self>) {
         match self.repo.kind {
-            VcsKind::Git => self.run_op("Push", Op::Git(GitOp::Push), false, cx),
+            VcsKind::Git => {
+                // A branch with no upstream: ask where to push it first.
+                let current = self
+                    .snapshot
+                    .branches
+                    .iter()
+                    .find(|b| b.is_current && !b.is_remote)
+                    .map(|b| b.name.clone());
+                if let Some(branch) = current
+                    && self.snapshot.upstream.is_none()
+                {
+                    self.prompt_push_upstream(branch, cx);
+                    return;
+                }
+                self.run_op("Push", Op::Git(GitOp::Push), false, cx)
+            }
             VcsKind::Jj => self.run_op("Push", Op::Jj(JjOp::GitPush), false, cx),
         }
     }
@@ -2297,6 +2335,75 @@ impl RepoView {
             input,
             kind: PromptKind::SavePatch { tab, rev },
         }));
+    }
+
+    fn prompt_push_upstream(&mut self, branch: String, cx: &mut Context<Self>) {
+        let remotes: Vec<&str> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        let Some(remote) = remotes
+            .iter()
+            .find(|r| **r == "origin")
+            .or_else(|| remotes.first())
+            .map(|r| r.to_string())
+        else {
+            self.emit_toast(
+                format!(
+                    "`{branch}` has nowhere to go: add a remote first (Remotes > Add Remote...)"
+                ),
+                true,
+                cx,
+            );
+            return;
+        };
+        let tab = cx.entity();
+        let target = format!("{remote}/{branch}");
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new(target.clone(), false, cx);
+            editor.set_text(target.clone(), cx);
+            editor
+        });
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Push branch".to_string(),
+            description: format!(
+                "`{branch}` has no upstream branch yet. Push it to this remote branch and track it:"
+            ),
+            confirm_label: "Push".to_string(),
+            input,
+            kind: PromptKind::PushUpstream { tab, branch },
+        }));
+    }
+
+    pub fn push_set_upstream(
+        &mut self,
+        target: &str,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let remotes: Vec<&str> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        match vcs::parse_push_target(target, &remotes) {
+            Ok((remote, remote_branch)) => {
+                let op = Op::Git(GitOp::PushSetUpstream {
+                    remote,
+                    local: branch,
+                    remote_branch,
+                });
+                self.run_op("Push", op, false, cx);
+                true
+            }
+            Err(err) => {
+                self.emit_toast(err, true, cx);
+                false
+            }
+        }
     }
 
     pub fn prompt_add_remote(&mut self, cx: &mut Context<Self>) {

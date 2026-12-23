@@ -1001,7 +1001,15 @@ impl KatanaApp {
             return;
         };
         let value = dialog.input.read(cx).text().trim().to_string();
+        let reopen = dialog.clone();
         match dialog.kind {
+            PromptKind::PushUpstream { tab, branch } => {
+                let started = tab.update(cx, |view, cx| view.push_set_upstream(&value, branch, cx));
+                if !started {
+                    // Keep the dialog so the target can be corrected.
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
             PromptKind::NewBranch { tab } => {
                 if value.is_empty() {
                     self.push_toast("Branch name cannot be empty".to_string(), true, cx);
@@ -2595,7 +2603,8 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::StashPush { tab }
             | PromptKind::BranchAt { tab, .. }
             | PromptKind::NewTag { tab, .. }
-            | PromptKind::SavePatch { tab, .. } => tab == view,
+            | PromptKind::SavePatch { tab, .. }
+            | PromptKind::PushUpstream { tab, .. } => tab == view,
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,

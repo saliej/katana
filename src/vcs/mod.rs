@@ -478,6 +478,12 @@ pub enum GitOp {
     Fetch,
     Pull,
     Push,
+    /// Push `local` to `remote_branch` on `remote` and track it there.
+    PushSetUpstream {
+        remote: String,
+        local: String,
+        remote_branch: String,
+    },
     PruneRemote(String),
     CherryPick(String),
     Revert(String),
@@ -588,6 +594,29 @@ pub(crate) fn validate_rev(rev: &str) -> Result<(), String> {
         return Err(format!("Invalid revision `{rev}`"));
     }
     Ok(())
+}
+
+/// Split a push target like `origin/feature/x` into the remote and the
+/// branch on it. Remote names may contain `/`, so the longest known remote
+/// that prefixes the text wins.
+pub fn parse_push_target(text: &str, remotes: &[&str]) -> Result<(String, String), String> {
+    let text = text.trim();
+    let remote = remotes
+        .iter()
+        .filter(|r| {
+            text.len() > r.len() + 1 && text.starts_with(*r) && text[r.len()..].starts_with('/')
+        })
+        .max_by_key(|r| r.len())
+        .ok_or_else(|| {
+            format!(
+                "Start with a remote name, e.g. {}/{}",
+                remotes.first().copied().unwrap_or("origin"),
+                text.rsplit('/').next().unwrap_or(text)
+            )
+        })?;
+    let branch = &text[remote.len() + 1..];
+    validate_ref_name(branch)?;
+    Ok((remote.to_string(), branch.to_string()))
 }
 
 pub(crate) fn validate_remote_name(name: &str) -> Result<(), String> {
@@ -1879,6 +1908,28 @@ mod tests {
             redact_credentials("https://example.com/repo.git"),
             "https://example.com/repo.git"
         );
+    }
+
+    #[test]
+    fn parses_push_targets() {
+        let remotes = ["origin", "team/fork"];
+        assert_eq!(
+            parse_push_target("origin/main", &remotes),
+            Ok(("origin".to_string(), "main".to_string()))
+        );
+        assert_eq!(
+            parse_push_target(" origin/feature/x ", &remotes),
+            Ok(("origin".to_string(), "feature/x".to_string()))
+        );
+        // The longest matching remote name wins.
+        assert_eq!(
+            parse_push_target("team/fork/topic", &remotes),
+            Ok(("team/fork".to_string(), "topic".to_string()))
+        );
+        assert!(parse_push_target("main", &remotes).is_err());
+        assert!(parse_push_target("elsewhere/main", &remotes).is_err());
+        assert!(parse_push_target("origin/", &remotes).is_err());
+        assert!(parse_push_target("origin/-x", &remotes).is_err());
     }
 
     #[test]

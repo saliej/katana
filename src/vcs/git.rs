@@ -1223,6 +1223,17 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
             }
         }
         GitOp::Push => git_combined(cwd, &["push"]),
+        GitOp::PushSetUpstream {
+            remote,
+            local,
+            remote_branch,
+        } => {
+            validate_remote_name(remote)?;
+            validate_ref_name(local)?;
+            validate_ref_name(remote_branch)?;
+            let refspec = format!("refs/heads/{local}:refs/heads/{remote_branch}");
+            git_combined(cwd, &["push", "--set-upstream", remote.trim(), &refspec])
+        }
         GitOp::WriteCommitGraph => config::rebuild_commit_graph(repo),
         GitOp::PruneRemote(name) => {
             validate_remote_name(name)?;

@@ -454,7 +454,9 @@ impl RepoView {
         }
 
         if let Some(err) = &self.error {
-            let text: String = err.chars().take(120).collect();
+            // One line: the bar is one line tall.
+            let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let text: String = first.trim().chars().take(160).collect();
             bar = bar.child(
                 div()
                     .flex_1()

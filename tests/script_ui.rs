@@ -2352,3 +2352,88 @@ fn scripted_ui_add_remote_dialog_takes_a_bare_url() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+#[test]
+fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = make_git_repo("push-upstream");
+    let bare = temp_dir("push-upstream-bare");
+    run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &bare.path().display().to_string(),
+        ],
+    );
+
+    let mut child = katana_cmd()
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    send("wait");
+    send("push");
+    let overlay = send("state")["overlay"].clone();
+    assert_eq!(overlay["title"], "Push branch", "{overlay}");
+    assert_eq!(overlay["value"], "origin/main", "{overlay}");
+    // A target without a known remote keeps the dialog open.
+    send("dialog-submit nowhere/main");
+    assert_eq!(send("state")["overlay"]["title"], "Push branch");
+    send("dialog-submit origin/published");
+    send("wait");
+    let state = send("state");
+    assert_eq!(
+        state["tabs"][0]["upstream"], "origin/published",
+        "{}",
+        state["tabs"][0]
+    );
+    let out = git_cmd(&bare, &["rev-parse", "--verify", "refs/heads/published"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "branch pushed to the remote");
+
+    // A failed operation is reported by a toast only, not left in the
+    // status bar.
+    run_git(
+        &repo,
+        &["remote", "set-url", "origin", "/nonexistent/repo.git"],
+    );
+    send("fetch");
+    send("wait");
+    let state = send("state");
+    assert_eq!(
+        state["tabs"][0]["error"],
+        Value::Null,
+        "{}",
+        state["tabs"][0]["error"]
+    );
+    assert!(
+        state["toasts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["error"] == true),
+        "{}",
+        state["toasts"]
+    );
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}
