@@ -254,7 +254,7 @@ impl RepoView {
             );
         }
         for (ix, parent) in commit.parents.iter().enumerate() {
-            let known = self.snapshot.commits.iter().find(|c| &c.id == parent);
+            let known = self.find_commit(parent);
             let short: String = parent.chars().take(8).collect();
             let target = parent.clone();
             let mut row = div()

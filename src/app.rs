@@ -1044,7 +1044,7 @@ impl KatanaApp {
             PromptKind::SavePatch { tab, rev } => {
                 let (repo, commit) = {
                     let view = tab.read(cx);
-                    let commit = view.snapshot.commits.iter().find(|c| c.id == rev).cloned();
+                    let commit = view.find_commit(&rev).cloned();
                     (view.repo.clone(), commit)
                 };
                 match commit {

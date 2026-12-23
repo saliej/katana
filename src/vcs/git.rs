@@ -1189,15 +1189,24 @@ fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
     lines
 }
 
+/// `text` as an extended regex matching it literally (for `-G`).
+pub fn content_regex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `git log` over everything shown in the history, filtered by `query`.
 pub fn search_history(
     repo: &Repo,
     query: &HistoryQuery,
     local_branches: &HashSet<String>,
 ) -> Result<Vec<Commit>, String> {
-    if !has_head(&repo.path) {
-        return Ok(Vec::new());
-    }
     let mut args: Vec<String> = [
         "--no-pager",
         "--literal-pathspecs",
@@ -1208,27 +1217,33 @@ pub fn search_history(
         "--branches",
         "--remotes",
         "--tags",
-        "HEAD",
         "--date-order",
         "-n",
         "600",
         "--no-color",
         LOG_FORMAT,
-        // Plain text, either case.
+        // Plain text, either case, every word.
         "--regexp-ignore-case",
         "--fixed-strings",
+        "--all-match",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    if let Some(message) = &query.message {
-        args.push(format!("--grep={message}"));
+    // An unborn HEAD still leaves other branches to search.
+    if has_head(&repo.path) {
+        args.push("HEAD".to_string());
+    }
+    for word in &query.message {
+        args.push(format!("--grep={word}"));
     }
     if let Some(author) = &query.author {
         args.push(format!("--author={author}"));
     }
     if let Some(content) = &query.content {
-        args.push(format!("-S{content}"));
+        // Any added or removed line with the text (-S would only see
+        // changes in how often it occurs).
+        args.push(format!("-G{}", content_regex(content)));
     }
     if let Some(path) = &query.path {
         args.push("--".to_string());

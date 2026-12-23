@@ -2470,9 +2470,10 @@ fn run_search_script(repo: &Path, tag: &str, searches: &[&str]) -> Vec<Value> {
     for search in searches {
         script.push_str(&format!("search {search}\nwait\nstate\n"));
     }
-    // The first search's newest result shows its details.
+    // The first search's newest result shows its details, and stays
+    // selected through a refresh.
     script.push_str(&format!(
-        "search {}\nwait\nselect-commit 0\nwait\nstate\nsearch-clear\nstate\nquit\n",
+        "search {}\nwait\nselect-commit 0\nwait\nstate\nrefresh\nwait\nstate\nsearch-clear\nstate\nquit\n",
         searches[0]
     ));
     std::fs::write(&script_path, script).unwrap();
@@ -2587,19 +2588,24 @@ fn scripted_ui_searches_git_history() {
             "path:deep/needle.txt",
             "content:magic_token",
             "author:\"UI Test\" path:deep",
-            "Filler 64",
+            "\"Filler 64\"",
+            "needle bury",
         ],
     );
     for (i, tab) in tabs[..4].iter().enumerate() {
         assert_eq!(search_ids(tab), vec![needle.clone()], "search {i}: {tab}");
     }
     assert!(search_ids(&tabs[4]).is_empty(), "terms combine");
-    // `Filler 64` also matches 640 to 649.
+    // The phrase `Filler 64` also matches 640 to 649.
     assert_eq!(search_ids(&tabs[5]).len(), 11);
+    // Words match in any order.
+    assert_eq!(search_ids(&tabs[6]), vec![needle.clone()]);
     // Selecting a result beyond the loaded history shows it.
-    assert_eq!(tabs[6]["selected_commit"], needle.as_str());
-    assert_eq!(tabs[6]["detail_message"], "Bury the needle");
-    assert!(tabs[7]["search"].is_null());
+    assert_eq!(tabs[7]["selected_commit"], needle.as_str());
+    assert_eq!(tabs[7]["detail_message"], "Bury the needle");
+    assert_eq!(tabs[8]["selected_commit"], needle.as_str(), "kept on refresh");
+    assert!(tabs[9]["search"].is_null());
+    assert_ne!(tabs[9]["selected_commit"], needle.as_str());
 }
 
 #[test]
@@ -2661,5 +2667,6 @@ fn scripted_ui_searches_jj_history() {
     }
     assert!(found(&tabs[4]).is_empty(), "terms combine");
     assert_eq!(tabs[5]["detail_message"], "Bury the needle");
-    assert!(tabs[6]["search"].is_null());
+    assert_eq!(tabs[6]["selected_commit"], needle.as_str(), "kept on refresh");
+    assert!(tabs[7]["search"].is_null());
 }

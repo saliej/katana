@@ -525,8 +525,8 @@ fn bookmark_revset(name: &str) -> String {
 pub fn search_revset(query: &HistoryQuery) -> String {
     let quote = |text: &str| format!("\"{}\"", escape_revset_string(text));
     let mut terms = Vec::new();
-    if let Some(message) = &query.message {
-        terms.push(format!("description(substring-i:{})", quote(message)));
+    for word in &query.message {
+        terms.push(format!("description(substring-i:{})", quote(word)));
     }
     if let Some(author) = &query.author {
         terms.push(format!("author(substring-i:{})", quote(author)));

@@ -105,11 +105,12 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   folders opened.
 - **History search**: typing in the history filter narrows the loaded
   commits; Enter searches the whole history (every branch, remote and tag)
-  and lists the matches under a banner with Clear. Plain words match the
-  commit message; `author:`, `path:` and `content:` (lines added or removed,
-  like `git log -S`) narrow it, combine, and take quoted values
-  (`author:"Ann Lee" path:src/`). Matching is case-insensitive; up to 600
-  results.
+  and lists the matches under a banner with Clear. Plain words must all be
+  in the commit message (a quoted phrase matches as a whole); `author:`,
+  `path:` and `content:` (a line added or removed containing the text)
+  narrow it, combine, and take quoted values (`author:"Ann Lee" path:src/`).
+  Matching is case-insensitive; up to 600 results, refreshed when the
+  history changes.
 - Clicking a branch, remote branch or tag selects its commit in All Commits;
   double-clicking a local branch checks it out. Clicking a stash shows its
   changes (file list and diff) with Apply / Pop / Drop.

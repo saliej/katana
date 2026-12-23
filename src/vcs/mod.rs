@@ -809,48 +809,72 @@ pub fn blame(repo: &Repo, path: &str) -> Result<Vec<BlameLine>, String> {
 /// A search over the whole history: every given part must match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HistoryQuery {
-    /// Text in the commit message (case-insensitive).
-    pub message: Option<String>,
+    /// Words (or quoted phrases) that must all be in the commit message.
+    pub message: Vec<String>,
     /// Text in the author's name or email (case-insensitive).
     pub author: Option<String>,
     /// A file (or directory) the commit changed.
     pub path: Option<String>,
-    /// Text the commit added or removed (git's pickaxe, `-S`).
+    /// Text in a line the commit added or removed.
     pub content: Option<String>,
 }
 
 impl HistoryQuery {
     /// Parse the filter box's text: `author:`, `path:` and `content:`
-    /// prefixes (a value with spaces in double quotes), the rest is message
-    /// text. None when there is nothing to search for.
+    /// prefixes (any case; a value with spaces in double quotes, the last
+    /// one counts), the rest is message words. None when there is nothing
+    /// to search for.
     pub fn parse(text: &str) -> Option<Self> {
         let mut query = HistoryQuery::default();
-        let mut message: Vec<String> = Vec::new();
         let mut rest = text.trim();
         while !rest.is_empty() {
             let (token, after) = next_token(rest);
             rest = after.trim_start();
-            let slot = match token.split_once(':') {
-                Some(("author", value)) => Some((&mut query.author, value)),
-                Some(("path", value)) => Some((&mut query.path, value)),
-                Some(("content", value)) => Some((&mut query.content, value)),
-                _ => None,
-            };
+            let slot = token.split_once(':').and_then(|(prefix, value)| {
+                let slot = match prefix.to_ascii_lowercase().as_str() {
+                    "author" => &mut query.author,
+                    "path" => &mut query.path,
+                    "content" => &mut query.content,
+                    _ => return None,
+                };
+                Some((slot, value))
+            });
             match slot {
                 Some((slot, value)) => {
-                    let value = value.trim_matches('"').to_string();
+                    let value = value.replace('"', "");
                     if !value.is_empty() {
                         *slot = Some(value);
                     }
                 }
-                None => message.push(token.trim_matches('"').to_string()),
+                None => {
+                    let word = token.replace('"', "");
+                    if !word.is_empty() {
+                        query.message.push(word);
+                    }
+                }
             }
         }
-        let message = message.join(" ");
-        if !message.is_empty() {
-            query.message = Some(message);
-        }
         (query != HistoryQuery::default()).then_some(query)
+    }
+
+    /// Whether the text uses a prefix (`author:`, `path:`, `content:`).
+    pub fn is_prefixed(text: &str) -> bool {
+        HistoryQuery::parse(text)
+            .is_some_and(|q| q.author.is_some() || q.path.is_some() || q.content.is_some())
+    }
+
+    /// Whether a loaded commit matches the message words and author (on
+    /// the summary line; path and content need a search).
+    pub fn matches_loaded(&self, commit: &Commit) -> bool {
+        let summary = commit.summary.to_lowercase();
+        self.message
+            .iter()
+            .all(|word| summary.contains(&word.to_lowercase()))
+            && self.author.as_ref().is_none_or(|author| {
+                let author = author.to_lowercase();
+                commit.author.to_lowercase().contains(&author)
+                    || commit.author_email.to_lowercase().contains(&author)
+            })
     }
 }
 
@@ -2045,25 +2069,34 @@ mod tests {
         assert_eq!(
             HistoryQuery::parse("fix crash"),
             Some(HistoryQuery {
-                message: Some("fix crash".into()),
+                message: vec!["fix".into(), "crash".into()],
                 ..Default::default()
             })
         );
         assert_eq!(
-            HistoryQuery::parse(r#"author:"Ada L" path:src/a.rs content:engine() login bug"#),
+            HistoryQuery::parse(
+                r#"Author:"Ada L" path:"my dir"/a.rs content:engine() "login bug""#
+            ),
             Some(HistoryQuery {
-                message: Some("login bug".into()),
+                message: vec!["login bug".into()],
                 author: Some("Ada L".into()),
-                path: Some("src/a.rs".into()),
+                path: Some("my dir/a.rs".into()),
                 content: Some("engine()".into()),
             })
         );
-        // An empty prefix value is ignored.
+        // Empty values are ignored.
         assert_eq!(HistoryQuery::parse("author:"), None);
+        assert_eq!(HistoryQuery::parse("\"\""), None);
         assert_eq!(
             jj::search_revset(&HistoryQuery::parse(r#"author:ada say "hi""#).unwrap()),
-            r#"description(substring-i:"say hi") & author(substring-i:"ada")"#
+            concat!(
+                r#"description(substring-i:"say") & description(substring-i:"hi")"#,
+                r#" & author(substring-i:"ada")"#
+            )
         );
+        assert!(HistoryQuery::is_prefixed("fix author:ada"));
+        assert!(!HistoryQuery::is_prefixed("fix: crash"));
+        assert_eq!(git::content_regex("a.b(1)"), r"a\.b\(1\)");
     }
 
     #[test]

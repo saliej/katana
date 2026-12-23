@@ -474,6 +474,8 @@ pub struct RepoView {
     pub(crate) commit_detail: Option<CommitDetail>,
     pub(crate) detail_loading: bool,
     pub(crate) detail_request: u64,
+    /// Numbers whole-history searches, so a superseded one is ignored.
+    search_request: u64,
     pub(crate) selected_file: Option<String>,
     /// Which of the selected file's changes are shown (Git: staged or not).
     pub(crate) selected_side: ChangeSide,
@@ -536,6 +538,7 @@ pub(crate) struct HistorySearch {
     pub results: Option<Rc<Vec<Commit>>>,
     pub error: Option<String>,
     request: u64,
+    graph: Rc<Vec<GraphRow>>,
 }
 
 /// The diff saved in a stash, split into files like a commit's.
@@ -597,6 +600,7 @@ impl RepoView {
             commit_detail: None,
             detail_loading: false,
             detail_request: 0,
+            search_request: 0,
             selected_file: None,
             selected_side: ChangeSide::Unstaged,
             file_diff: None,
@@ -927,12 +931,13 @@ impl RepoView {
             self.snapshot.head_change_id.clone(),
         );
         let previous_files = self.snapshot.files.clone();
+        let previous_history = history_fingerprint(&self.snapshot);
         let previous_selected_commit = self.selected_commit.clone();
         let previous_selected_file = self.selected_file.clone();
         let previous_selected_change_id = self
             .selected_commit
             .as_ref()
-            .and_then(|id| self.snapshot.commits.iter().find(|c| &c.id == id))
+            .and_then(|id| self.find_commit(id))
             .and_then(|commit| commit.change_id.clone());
 
         // Keep displaying counts for unchanged paths while numstat refreshes.
@@ -946,13 +951,28 @@ impl RepoView {
         self.load_change_stats(cx);
         self.graph = diff::compute_graph(&self.snapshot.commits);
         self.recompute_filter(cx);
+        // Search results go stale when the history changes: search again.
+        if previous_history != history_fingerprint(&self.snapshot)
+            && self.search.as_ref().is_some_and(|s| s.results.is_some())
+        {
+            self.run_search(cx);
+        }
 
-        let resolved_selection = resolve_selection_after_snapshot(
-            self.repo.kind,
-            &self.snapshot.commits,
-            self.selected_commit.as_deref(),
-            previous_selected_change_id.as_deref(),
-        );
+        // A search result outside the loaded history stays selected.
+        let resolved_selection = if self
+            .selected_commit
+            .as_deref()
+            .is_some_and(|id| self.visible_commits.iter().any(|c| c.id == id))
+        {
+            self.selected_commit.clone()
+        } else {
+            resolve_selection_after_snapshot(
+                self.repo.kind,
+                &self.snapshot.commits,
+                self.selected_commit.as_deref(),
+                previous_selected_change_id.as_deref(),
+            )
+        };
         let valid_commit =
             resolved_selection.is_some() && self.selected_commit == resolved_selection;
         self.selected_commit = resolved_selection;
@@ -1021,18 +1041,28 @@ impl RepoView {
 
     pub(crate) fn recompute_filter(&mut self, cx: &App) {
         // A whole-history search shows its results instead.
-        if let Some(results) = self.search.as_ref().and_then(|s| s.results.clone()) {
-            self.visible_graph = Rc::new(diff::compute_graph(&results));
+        if let Some(search) = self.search.as_ref()
+            && let Some(results) = search.results.clone()
+        {
+            self.visible_graph = search.graph.clone();
             self.visible_commits = results;
             return;
         }
-        let needle = self.filter.read(cx).text().trim().to_lowercase();
+        let text = self.filter.read(cx).text().trim().to_string();
+        let needle = text.to_lowercase();
+        // A query with prefixes narrows by its words and author until Enter.
+        let query = vcs::HistoryQuery::is_prefixed(&text)
+            .then(|| vcs::HistoryQuery::parse(&text))
+            .flatten();
         let indices: Vec<usize> = self
             .snapshot
             .commits
             .iter()
             .enumerate()
-            .filter(|(_, commit)| commit.matches(&needle))
+            .filter(|(_, commit)| match &query {
+                Some(query) => query.matches_loaded(commit),
+                None => commit.matches(&needle),
+            })
             .map(|(ix, _)| ix)
             .collect();
         self.visible_commits = Rc::new(
@@ -1067,20 +1097,36 @@ impl RepoView {
     /// Search the whole history for the filter box's text (Enter).
     pub fn start_search(&mut self, cx: &mut Context<Self>) {
         let text = self.filter.read(cx).text().trim().to_string();
-        let Some(query) = vcs::HistoryQuery::parse(&text) else {
+        if vcs::HistoryQuery::parse(&text).is_none() {
             self.search = None;
             self.recompute_filter(cx);
             cx.notify();
             return;
-        };
-        let request = self.search.as_ref().map_or(0, |s| s.request) + 1;
+        }
         self.search = Some(HistorySearch {
             text,
             loading: true,
             results: None,
             error: None,
-            request,
+            request: 0,
+            graph: Rc::new(Vec::new()),
         });
+        self.run_search(cx);
+    }
+
+    /// (Re)run the current search; a rerun keeps showing the old results
+    /// until the new ones arrive.
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.search_request += 1;
+        let request = self.search_request;
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let Some(query) = vcs::HistoryQuery::parse(&search.text) else {
+            return;
+        };
+        search.request = request;
+        search.loading = true;
         let repo = self.repo.clone();
         let locals: HashSet<String> = self
             .snapshot
@@ -1092,18 +1138,53 @@ impl RepoView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { vcs::search_history(&repo, &query, &locals) })
+                .background_spawn(async move {
+                    let commits = vcs::search_history(&repo, &query, &locals)?;
+                    let graph = diff::compute_subset_graph(&commits);
+                    Ok::<_, String>((commits, graph))
+                })
                 .await;
             this.update(cx, |this, cx| {
+                // The selected result, to find again after a rewrite.
+                let selected_change = this
+                    .selected_commit
+                    .as_deref()
+                    .and_then(|id| this.find_commit(id))
+                    .and_then(|c| c.change_id.clone());
                 let Some(search) = this.search.as_mut().filter(|s| s.request == request) else {
                     return;
                 };
                 search.loading = false;
                 match result {
-                    Ok(commits) => search.results = Some(Rc::new(commits)),
-                    Err(err) => search.error = Some(err),
+                    Ok((commits, graph)) => {
+                        search.results = Some(Rc::new(commits));
+                        search.graph = Rc::new(graph);
+                        search.error = None;
+                    }
+                    Err(err) => {
+                        search.results = None;
+                        search.error = Some(err);
+                    }
                 }
                 this.recompute_filter(cx);
+                let selected = this.selected_commit.clone();
+                if selected
+                    .as_deref()
+                    .is_some_and(|id| this.find_commit(id).is_none())
+                {
+                    let replacement = resolve_selection_after_snapshot(
+                        this.repo.kind,
+                        &this.visible_commits,
+                        selected.as_deref(),
+                        selected_change.as_deref(),
+                    )
+                    .or_else(|| this.snapshot.commits.first().map(|c| c.id.clone()));
+                    this.selected_commit = None;
+                    this.commit_detail = None;
+                    if let Some(id) = replacement {
+                        this.select_commit(id, cx);
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -1115,6 +1196,16 @@ impl RepoView {
         self.search = None;
         self.filter.update(cx, |editor, cx| editor.set_text("", cx));
         self.recompute_filter(cx);
+        // A result from beyond the loaded history is gone with the search.
+        if let Some(id) = self.selected_commit.clone()
+            && self.find_commit(&id).is_none()
+        {
+            self.selected_commit = None;
+            self.commit_detail = None;
+            if let Some(first) = self.snapshot.commits.first().map(|c| c.id.clone()) {
+                self.select_commit(first, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1415,7 +1506,9 @@ impl RepoView {
         };
         self.section = Section::History;
         if !self.visible_commits.iter().any(|c| c.id == id) {
-            // Hidden by the commit filter: clear it so the commit shows.
+            // Hidden by the commit filter or a search: clear it so the
+            // commit shows.
+            self.search = None;
             self.filter
                 .update(cx, |ed, cx| ed.set_text(String::new(), cx));
             self.recompute_filter(cx);
@@ -2805,6 +2898,22 @@ impl RepoView {
             kind: PromptKind::StashPush { tab },
         }));
     }
+}
+
+/// What a whole-history search depends on: HEAD, the branch tips and (jj)
+/// the latest operation.
+fn history_fingerprint(
+    snapshot: &RepoSnapshot,
+) -> (Option<String>, Vec<(String, String)>, Option<String>) {
+    (
+        snapshot.head_id.clone(),
+        snapshot
+            .branches
+            .iter()
+            .map(|b| (b.name.clone(), b.target.clone()))
+            .collect(),
+        snapshot.operations.first().map(|op| op.id.clone()),
+    )
 }
 
 fn resolve_selection_after_snapshot(
