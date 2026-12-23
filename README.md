@@ -141,6 +141,12 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   (`jj git fetch` / `jj git push`). Git fetches prune deleted remote branches
   unless `fetch.prune` is false; Pull rebases when `pull.rebase` is set and
   otherwise only fast-forwards.
+- Git **Push...** (next to Push, or the palette): push to another branch
+  (`remote/branch`), **Force (with lease)**, **Include tags**
+  (`--follow-tags`) and **Set as upstream**. When a push is rejected because
+  the branch was rewritten (amend, rebase), Katana offers to force it with a
+  lease, which is refused if someone pushed since the last fetch. Tags:
+  **Push Tag** on a tag, **Push All Tags** on the Tags section.
 - **Remotes panel**: list remotes and URLs, add remote, remove remote
   (confirmation), fetch a single remote, prune remote-tracking refs, copy URL.
 - **Credentials**: when git or ssh needs a user name, password, personal

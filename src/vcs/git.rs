@@ -1507,6 +1507,46 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
             }
         }
         GitOp::Push => git_combined(cwd, &["push"]),
+        GitOp::PushTo {
+            remote,
+            local,
+            remote_branch,
+            force,
+            tags,
+            set_upstream,
+        } => {
+            validate_remote_name(remote)?;
+            validate_ref_name(local)?;
+            validate_ref_name(remote_branch)?;
+            let mut args = vec!["push".to_string()];
+            if *force {
+                args.push("--force-with-lease".to_string());
+            }
+            if *tags {
+                args.push("--follow-tags".to_string());
+            }
+            if *set_upstream {
+                args.push("--set-upstream".to_string());
+            }
+            args.push(remote.trim().to_string());
+            args.push(format!(
+                "refs/heads/{}:refs/heads/{}",
+                local.trim(),
+                remote_branch.trim()
+            ));
+            combined_output(cwd, "git", &args)
+        }
+        GitOp::PushTags { remote, tag } => {
+            validate_remote_name(remote)?;
+            match tag {
+                Some(tag) => {
+                    validate_ref_name(tag)?;
+                    let refspec = format!("refs/tags/{}", tag.trim());
+                    git_combined(cwd, &["push", remote.trim(), &refspec])
+                }
+                None => git_combined(cwd, &["push", remote.trim(), "--tags"]),
+            }
+        }
         GitOp::PushSetUpstream {
             remote,
             local,

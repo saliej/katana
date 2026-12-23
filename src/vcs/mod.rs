@@ -495,6 +495,23 @@ pub enum GitOp {
     Fetch,
     Pull,
     Push,
+    /// Push `local` to `remote_branch` on `remote`, with options.
+    PushTo {
+        remote: String,
+        local: String,
+        remote_branch: String,
+        /// `--force-with-lease`: overwrite only what was last fetched.
+        force: bool,
+        /// `--follow-tags`: annotated tags on the pushed commits too.
+        tags: bool,
+        /// `--set-upstream`.
+        set_upstream: bool,
+    },
+    /// Push one tag, or all of them (None).
+    PushTags {
+        remote: String,
+        tag: Option<String>,
+    },
     /// Push `local` to `remote_branch` on `remote` and track it there.
     PushSetUpstream {
         remote: String,

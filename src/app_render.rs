@@ -367,6 +367,7 @@ impl KatanaApp {
                 cx,
             ),
             Overlay::AddRemote(dialog) => self.render_add_remote_overlay(dialog, window, cx),
+            Overlay::Push(dialog) => self.render_push_overlay(dialog, window, cx),
             Overlay::Clone(dialog) => self.render_clone_overlay(
                 dialog.url_input,
                 dialog.dest_input,
@@ -1218,6 +1219,138 @@ impl KatanaApp {
 }
 
 impl KatanaApp {
+    fn render_push_overlay(
+        &mut self,
+        dialog: crate::app::PushDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::app::PushOption;
+        let check = |id: &'static str,
+                     label: &'static str,
+                     detail: &'static str,
+                     on: bool,
+                     option: PushOption,
+                     cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .size(px(14.))
+                        .flex_none()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(rgb(if on {
+                            theme::ACCENT
+                        } else {
+                            theme::BORDER_STRONG
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(on, |el| el.child(ui::check_mark(theme::ACCENT))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(px(12.5)).child(label))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child(detail),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.toggle_push_option(option, cx)
+                }))
+        };
+        let force = dialog.force;
+        let panel = div()
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(rgb(theme::BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_STRONG))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(format!("Push '{}'", dialog.branch)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("To (remote/branch)"),
+            )
+            .child(ui::input_view(dialog.target, window, cx, None, px(34.)))
+            .child(check(
+                "push-force",
+                "Force (with lease)",
+                "Replace the remote branch, but only if nobody pushed since your last fetch.",
+                dialog.force,
+                PushOption::Force,
+                cx,
+            ))
+            .child(check(
+                "push-tags",
+                "Include tags",
+                "Also push annotated tags on the pushed commits (--follow-tags).",
+                dialog.tags,
+                PushOption::Tags,
+                cx,
+            ))
+            .child(check(
+                "push-upstream",
+                "Set as upstream",
+                "Track this remote branch from now on.",
+                dialog.set_upstream,
+                PushOption::SetUpstream,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        ui::pill_button("push-cancel", "Cancel", false, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.overlay = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::icon_pill_button(
+                            "push-submit",
+                            ui::Icon::Push,
+                            if force { "Force Push" } else { "Push" },
+                            true,
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_push(cx)),
+                        ),
+                    ),
+            );
+        modal_backdrop(panel.into_any_element())
+    }
+
     fn render_add_remote_overlay(
         &mut self,
         dialog: crate::app::AddRemoteDialog,

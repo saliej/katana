@@ -41,6 +41,8 @@ pub enum MenuAction {
     },
     // Sidebar items.
     NewBranch,
+    /// Git: push one tag, or all (None).
+    PushTags(Option<String>),
     FetchRemote(String),
     PruneRemote(String),
     RequestRemoveRemote(String),
@@ -289,6 +291,10 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                     "Checkout",
                     MenuAction::CheckoutCommit(name.clone()),
                 ));
+                entries.push(MenuEntry::item(
+                    format!("Push Tag '{name}'"),
+                    MenuAction::PushTags(Some(name.clone())),
+                ));
                 entries.push(MenuEntry::Separator);
             }
             entries.push(MenuEntry::item(
@@ -309,6 +315,9 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             MenuEntry::item("Show Operation Log", MenuAction::ShowOperations),
             MenuEntry::item("Undo Last Operation", MenuAction::JjUndo),
         ],
+        (SidebarItem::Header(SectionKey::Tags), VcsKind::Git) => {
+            vec![MenuEntry::item("Push All Tags", MenuAction::PushTags(None))]
+        }
         (SidebarItem::Header(SectionKey::Tags), _) | (SidebarItem::Folder, _) => Vec::new(),
     }
 }
