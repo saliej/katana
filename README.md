@@ -344,6 +344,10 @@ only; Wine is not a supported platform.
 cargo run --release                    # opens the current directory's repo
 cargo run --release -- ~/src/repo-a ~/src/repo-b
 cargo run --release -- --script demo.script
+
+# Smaller builds (slower to compile):
+cargo build --profile release-lean     # same speed, about 12% smaller
+cargo build --profile release-small    # optimized for size, aborts on panic
 ```
 
 Other flags: `--control`, `--script-quit`, `-V/--version`, `-h/--help`.
