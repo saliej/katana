@@ -39,6 +39,13 @@ pub enum MenuAction {
         id: String,
         label: String,
     },
+    /// jj: ask where to rebase a change (by change id).
+    JjRebaseOnto {
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+    },
+    /// jj: rebase the working copy's branch onto this change.
+    JjRebaseCurrentHere(String),
     // Sidebar items.
     NewBranch,
     FetchRemote(String),
@@ -560,6 +567,41 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
     entries.push(MenuEntry::item(
         "Duplicate",
         MenuAction::JjDuplicate(id.clone()),
+    ));
+    entries.push(MenuEntry::Separator);
+    let change = commit.change_id.clone().unwrap_or_else(|| id.clone());
+    if !commit.is_working_copy {
+        entries.push(MenuEntry::item(
+            "Rebase Current Branch Here",
+            MenuAction::JjRebaseCurrentHere(change.clone()),
+        ));
+    }
+    use crate::vcs::JjRebaseMode;
+    entries.push(MenuEntry::submenu(
+        "Rebase",
+        vec![
+            MenuEntry::item(
+                "This Change Onto...",
+                MenuAction::JjRebaseOnto {
+                    mode: JjRebaseMode::Revision,
+                    rev: change.clone(),
+                },
+            ),
+            MenuEntry::item(
+                "With Descendants Onto...",
+                MenuAction::JjRebaseOnto {
+                    mode: JjRebaseMode::Source,
+                    rev: change.clone(),
+                },
+            ),
+            MenuEntry::item(
+                "Its Branch Onto...",
+                MenuAction::JjRebaseOnto {
+                    mode: JjRebaseMode::Branch,
+                    rev: change,
+                },
+            ),
+        ],
     ));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(

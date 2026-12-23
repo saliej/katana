@@ -420,6 +420,11 @@ pub enum PromptKind {
         tab: Entity<RepoView>,
         branch: String,
     },
+    JjRebase {
+        tab: Entity<RepoView>,
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+    },
     Init {
         vcs: VcsKind,
     },
@@ -1738,6 +1743,10 @@ impl RepoView {
             MenuAction::RequestClearStashes => self.request_clear_stashes(cx),
             MenuAction::ShowOperations => self.set_section(Section::Stashes, cx),
             MenuAction::JjUndo => self.jj_undo(cx),
+            MenuAction::JjRebaseOnto { mode, rev } => self.prompt_jj_rebase(mode, rev, cx),
+            MenuAction::JjRebaseCurrentHere(onto) => {
+                self.jj_rebase(crate::vcs::JjRebaseMode::Branch, "@".to_string(), onto, cx);
+            }
         }
         cx.notify();
     }
@@ -2045,6 +2054,64 @@ impl RepoView {
             return;
         }
         self.run_op("Describe", Op::Jj(JjOp::Describe(message)), true, cx);
+    }
+
+    fn prompt_jj_rebase(
+        &mut self,
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::vcs::JjRebaseMode;
+        let tab = cx.entity();
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new("bookmark, change id or revset", false, cx);
+            editor.set_text("trunk()", cx);
+            editor
+        });
+        let short: String = rev.chars().take(8).collect();
+        let what = match mode {
+            JjRebaseMode::Revision => {
+                format!("{short} alone (its descendants move onto its parent)")
+            }
+            JjRebaseMode::Source => format!("{short} and its descendants"),
+            JjRebaseMode::Branch => format!("the branch containing {short}"),
+        };
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Rebase".to_string(),
+            description: format!(
+                "Rebase {what} onto (a bookmark, change id or revset; trunk() is the main branch):"
+            ),
+            confirm_label: "Rebase".to_string(),
+            input,
+            kind: PromptKind::JjRebase { tab, mode, rev },
+        }));
+    }
+
+    /// Returns false (with a toast) when nothing was started.
+    pub fn jj_rebase(
+        &mut self,
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+        onto: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let onto = onto.trim().to_string();
+        if onto.is_empty() {
+            self.emit_toast("Enter where to rebase onto".to_string(), true, cx);
+            return false;
+        }
+        if self.operation.is_some() {
+            self.emit_toast("Another operation is still running…".to_string(), true, cx);
+            return false;
+        }
+        self.run_op(
+            "Rebase",
+            Op::Jj(JjOp::Rebase { mode, rev, onto }),
+            false,
+            cx,
+        );
+        true
     }
 
     pub fn jj_new(&mut self, cx: &mut Context<Self>) {

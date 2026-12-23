@@ -2437,3 +2437,133 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
     send("quit");
     let _ = wait_with_timeout(child, Duration::from_secs(10));
 }
+
+fn jj_available() -> bool {
+    Command::new("jj")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Run jj in `dir` with an isolated config and a fixed identity.
+fn run_jj(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("jj")
+        .current_dir(dir)
+        .args(args)
+        .env("JJ_CONFIG", empty_config_path())
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .output()
+        .expect("run jj");
+    assert!(
+        out.status.success(),
+        "jj {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn scripted_ui_jj_rebases_changes() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let repo = temp_dir("jj-rebase");
+    run_jj(&repo, &["git", "init"]);
+    std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Root"]);
+    std::fs::write(repo.join("f.txt"), "from A\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Alpha"]);
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Bravo"]);
+    run_jj(&repo, &["new", "description(substring:\"Root\")"]);
+    std::fs::write(repo.join("f.txt"), "from side\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Side"]);
+    run_jj(&repo, &["edit", "description(substring:\"Bravo\")"]);
+
+    let mut child = katana_cmd()
+        .env("JJ_USER", "UI Test")
+        .env("JJ_EMAIL", "ui@test.local")
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    let parent_of = |summary: &str| {
+        run_jj(
+            &repo,
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                &format!("description(substring:\"{summary}\")"),
+                "-T",
+                "parents.map(|p| p.description().first_line()).join(\",\")",
+            ],
+        )
+        .trim()
+        .to_string()
+    };
+    let id_of = |send: &mut dyn FnMut(&str) -> Value, summary: &str| {
+        send("state")["tabs"][0]["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["summary"] == summary)
+            .unwrap_or_else(|| panic!("no {summary}"))
+            .clone()
+    };
+    send("wait");
+    // B alone onto Side, by change id.
+    let b = id_of(&mut send, "Bravo");
+    let side = id_of(&mut send, "Side");
+    send(&format!("context-menu {}", b["id"].as_str().unwrap()));
+    send("menu-run Rebase > This Change Onto...");
+    let overlay = send("state")["overlay"].clone();
+    assert_eq!(overlay["title"], "Rebase", "{overlay}");
+    assert_eq!(overlay["value"], "trunk()");
+    send(&format!(
+        "dialog-submit {}",
+        side["change_id"].as_str().unwrap()
+    ));
+    send("wait");
+    assert_eq!(parent_of("Bravo"), "Side", "{}", send("state")["toasts"]);
+    assert_eq!(parent_of("Alpha"), "Root");
+
+    // Rebase Current Branch Here: the branch with @ (A's side: @ is B, now
+    // on Side) ... move A onto Side instead, from A's own menu, which
+    // conflicts on f.txt: the toast says so.
+    let a = id_of(&mut send, "Alpha");
+    send(&format!("context-menu {}", a["id"].as_str().unwrap()));
+    send("menu-run Rebase > With Descendants Onto...");
+    send(&format!(
+        "dialog-submit {}",
+        side["change_id"].as_str().unwrap()
+    ));
+    send("wait");
+    assert_eq!(parent_of("Alpha"), "Side");
+    let toasts = send("state")["toasts"].to_string();
+    assert!(toasts.contains("new conflicts"), "{toasts}");
+
+    // Rebase Current Branch Here (-b @): @ is Bravo, on Side; onto Alpha,
+    // the part of @'s branch not already under Alpha (Bravo) moves.
+    let alpha = id_of(&mut send, "Alpha");
+    send(&format!("context-menu {}", alpha["id"].as_str().unwrap()));
+    send("menu-run Rebase Current Branch Here");
+    send("wait");
+    assert_eq!(parent_of("Bravo"), "Alpha", "{}", send("state")["toasts"]);
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}

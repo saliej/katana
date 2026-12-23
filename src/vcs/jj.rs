@@ -606,6 +606,21 @@ pub fn run_shared(repo: &Repo, op: &SharedOp) -> Result<String, String> {
 pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
     let cwd = &repo.path;
     match op {
+        JjOp::Rebase { mode, rev, onto } => {
+            validate_rev(rev)?;
+            validate_rev(onto)?;
+            let out = jj_combined(
+                cwd,
+                &["rebase", mode.flag(), rev.trim(), "--onto", onto.trim()],
+            )?;
+            // jj records conflicts instead of stopping: say so up front
+            // (the toast shows the first line).
+            Ok(if out.contains("New conflicts appeared") {
+                format!("Rebased, with new conflicts to resolve\n{out}")
+            } else {
+                out
+            })
+        }
         JjOp::Duplicate(rev) => {
             validate_rev(rev)?;
             jj_str(cwd, &["duplicate", rev.trim()])

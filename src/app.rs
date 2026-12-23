@@ -1003,6 +1003,13 @@ impl KatanaApp {
         let value = dialog.input.read(cx).text().trim().to_string();
         let reopen = dialog.clone();
         match dialog.kind {
+            PromptKind::JjRebase { tab, mode, rev } => {
+                let started =
+                    tab.update(cx, |view, cx| view.jj_rebase(mode, rev, value.clone(), cx));
+                if !started {
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
             PromptKind::PushUpstream { tab, branch } => {
                 let started = tab.update(cx, |view, cx| view.push_set_upstream(&value, branch, cx));
                 if !started {
@@ -2604,7 +2611,8 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::BranchAt { tab, .. }
             | PromptKind::NewTag { tab, .. }
             | PromptKind::SavePatch { tab, .. }
-            | PromptKind::PushUpstream { tab, .. } => tab == view,
+            | PromptKind::PushUpstream { tab, .. }
+            | PromptKind::JjRebase { tab, .. } => tab == view,
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,
