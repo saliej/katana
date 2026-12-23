@@ -302,11 +302,17 @@ fn cached(dir: &Path, key: &str) -> Cached {
 /// it has none (remembered); Err: try again another time.
 fn fetch(email: &str, dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     let key = hash(email);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let builder = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
-        .user_agent(format!("Katana/{}", crate::version::VERSION))
-        .build()
-        .into();
+        .user_agent(format!("Katana/{}", crate::version::VERSION));
+    // Honor managed roots in the Windows certificate store.
+    #[cfg(windows)]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build(),
+    );
+    let agent: ureq::Agent = builder.build().into();
     std::fs::create_dir_all(dir)?;
     let none_marker = dir.join(format!("{key}.none"));
     let mut response = match agent.get(&avatar_url(email)).call() {
