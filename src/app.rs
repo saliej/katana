@@ -84,6 +84,9 @@ pub struct AddRemoteDialog {
 pub struct RebaseDialog {
     pub tab: Entity<RepoView>,
     pub base: Option<String>,
+    pub head: String,
+    /// Scrolls the list to a row.
+    pub scroll: ScrollHandle,
     pub branch: Option<String>,
     pub pushed: usize,
     pub rows: Vec<RebaseRow>,
@@ -1300,6 +1303,13 @@ impl KatanaApp {
         preset: Option<(String, vcs::RebaseAction)>,
         cx: &mut Context<Self>,
     ) {
+        if let Some((id, _)) = &preset
+            && !plan.commits.iter().any(|c| &c.id == id)
+        {
+            let short: String = id.chars().take(8).collect();
+            self.push_toast(format!("{short} is not in the current branch"), true, cx);
+            return;
+        }
         let rows: Vec<RebaseRow> = plan
             .commits
             .into_iter()
@@ -1326,10 +1336,20 @@ impl KatanaApp {
             .find(|r| r.action == vcs::RebaseAction::Reword)
             .map(|r| r.message.read(cx).focus_handle.clone())
             .or_else(|| Some(self.dialog_focus.clone()));
+        // Show the chosen commit (often at the bottom of a long list).
+        let scroll = ScrollHandle::new();
+        if let Some(ix) = rows
+            .iter()
+            .position(|r| r.action != vcs::RebaseAction::Pick)
+        {
+            scroll.scroll_to_item(ix);
+        }
         self.invalidate_overlay_request();
         self.overlay = Some(Overlay::InteractiveRebase(RebaseDialog {
             tab,
             base: plan.base,
+            head: plan.head,
+            scroll,
             branch: plan.branch,
             pushed: plan.pushed,
             original: rows.iter().map(|r| r.commit.id.clone()).collect(),
@@ -1351,9 +1371,13 @@ impl KatanaApp {
         {
             row.action = action;
             dialog.error = None;
-            if action == vcs::RebaseAction::Reword {
-                self.pending_focus = Some(row.message.read(cx).focus_handle.clone());
-            }
+            // Into the message for a reword; otherwise back to the dialog,
+            // as a focused message editor may have just gone.
+            self.pending_focus = Some(if action == vcs::RebaseAction::Reword {
+                row.message.read(cx).focus_handle.clone()
+            } else {
+                self.dialog_focus.clone()
+            });
             cx.notify();
         }
     }
@@ -1382,7 +1406,7 @@ impl KatanaApp {
         };
         let steps = dialog.steps(cx);
         let checked = if dialog.changes_anything(cx) {
-            vcs::validate_rebase_steps(&steps)
+            vcs::validate_rebase_steps(&steps, dialog.base.is_none())
         } else {
             Err("Nothing to change: pick another action or move a commit".to_string())
         };
@@ -1391,7 +1415,7 @@ impl KatanaApp {
                 self.overlay = None;
                 self.pending_focus = Some(dialog.tab.read(cx).focus_handle());
                 dialog.tab.update(cx, |view, cx| {
-                    view.interactive_rebase(dialog.base, steps, cx)
+                    view.interactive_rebase(dialog.base, dialog.head, dialog.branch, steps, cx)
                 });
             }
             Err(err) => {

@@ -521,6 +521,10 @@ pub enum GitOp {
     /// say, oldest first.
     InteractiveRebase {
         base: Option<String>,
+        /// HEAD and the branch when the steps were chosen: the rebase
+        /// refuses to run if either moved since.
+        head: String,
+        branch: Option<String>,
         steps: Vec<RebaseStep>,
     },
     ContinueOperation(InProgressKind),
@@ -593,8 +597,12 @@ pub struct RebaseStep {
     pub message: Option<String>,
 }
 
-/// Check the steps (oldest first) before running them.
-pub fn validate_rebase_steps(steps: &[RebaseStep]) -> Result<(), String> {
+/// Check the steps (oldest first) before running them; `from_root` when
+/// they start at the root commit.
+pub fn validate_rebase_steps(steps: &[RebaseStep], from_root: bool) -> Result<(), String> {
+    if from_root && steps.iter().all(|s| s.action == RebaseAction::Drop) {
+        return Err("Dropping every commit down to the root would leave nothing".to_string());
+    }
     match steps.iter().find(|s| s.action != RebaseAction::Drop) {
         Some(first) if first.action.melds() => {
             return Err(format!(
@@ -622,6 +630,8 @@ pub fn validate_rebase_steps(steps: &[RebaseStep]) -> Result<(), String> {
 pub struct RebasePlan {
     /// The commit before the first one (None: from the root).
     pub base: Option<String>,
+    /// HEAD when the plan was made.
+    pub head: String,
     /// Newest first, as in the history.
     pub commits: Vec<RebaseCommit>,
     /// How many of them are on a remote branch.
@@ -1142,10 +1152,17 @@ thread_local! {
 /// Run `f` with `env` set for the commands it starts (over the defaults,
 /// such as `GIT_SEQUENCE_EDITOR`).
 pub(crate) fn with_env<T>(env: Vec<(String, String)>, f: impl FnOnce() -> T) -> T {
-    let previous = EXTRA_ENV.replace(env);
-    let result = f();
-    EXTRA_ENV.set(previous);
-    result
+    /// Puts the previous environment back, also if `f` panics.
+    struct Restore(Option<Vec<(String, String)>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                EXTRA_ENV.set(previous);
+            }
+        }
+    }
+    let _restore = Restore(Some(EXTRA_ENV.replace(env)));
+    f()
 }
 
 /// Run `f` as a user operation: a command that succeeds printing only to

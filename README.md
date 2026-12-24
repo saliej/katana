@@ -112,8 +112,11 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   squashed or fixed up into the commit below it, dropped, or moved up and
   down. "Reword...", "Squash into Parent..." and "Drop..." open the same
   dialog with that choice made. It warns when commits are already on a
-  remote branch, refuses merges in the range, and stops on conflicts like
-  any rebase (Continue / Skip / Abort in the banner).
+  remote branch, refuses merges in the range or a branch that moved since
+  the dialog opened, and stops on conflicts like any rebase (Continue /
+  Skip / Abort in the banner). Messages are written by Katana (a squash
+  keeps both messages, without git's comment block); other branches
+  pointing into the range are not moved (`rebase.updateRefs` is off).
 - Right-click menus: branches (Checkout, Merge into and Rebase the current
   branch, New Branch from here, Delete, Copy name), remotes (Fetch, Prune,
   Copy URL, Manage Remotes, Remove), tags (Checkout, Delete, Copy name),

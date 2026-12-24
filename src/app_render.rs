@@ -1313,6 +1313,7 @@ impl KatanaApp {
             .unwrap_or_else(|| "the detached HEAD".to_string());
         let mut rows = div()
             .id("rebase-rows")
+            .track_scroll(&dialog.scroll)
             .flex()
             .flex_col()
             .max_h(px(440.))
@@ -1471,6 +1472,9 @@ impl KatanaApp {
                     ui::pill_button("rebase-cancel", "Cancel", false, false).on_click(cx.listener(
                         |this, _: &ClickEvent, _window, cx| {
                             this.overlay = None;
+                            if let Some(view) = this.active_view() {
+                                this.pending_focus = Some(view.read(cx).focus_handle());
+                            }
                             cx.notify();
                         },
                     )),

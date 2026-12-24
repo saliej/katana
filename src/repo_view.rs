@@ -2616,12 +2616,19 @@ impl RepoView {
     pub fn interactive_rebase(
         &mut self,
         base: Option<String>,
+        head: String,
+        branch: Option<String>,
         steps: Vec<vcs::RebaseStep>,
         cx: &mut Context<Self>,
     ) {
         self.run_op(
             "Interactive rebase",
-            Op::Git(GitOp::InteractiveRebase { base, steps }),
+            Op::Git(GitOp::InteractiveRebase {
+                base,
+                head,
+                branch,
+                steps,
+            }),
             false,
             cx,
         );
