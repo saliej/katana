@@ -524,6 +524,13 @@ impl RepoView {
         let rows = std::rc::Rc::new(rows);
         let staged_stats = std::rc::Rc::new(self.snapshot.staged_stats.clone());
         let unstaged_stats = std::rc::Rc::new(self.snapshot.unstaged_stats.clone());
+        let submodule_paths: std::rc::Rc<std::collections::HashSet<String>> = std::rc::Rc::new(
+            self.snapshot
+                .submodules
+                .iter()
+                .map(|s| s.path.clone())
+                .collect(),
+        );
         let selected_side = self.selected_side;
         let list_view = view.clone();
         let list_rows = rows.clone();
@@ -549,7 +556,8 @@ impl RepoView {
                             let side = *side;
                             let staged = file.staged;
                             let click_view = list_view.clone();
-                            changed_file_row(file, stats, selected)
+                            let submodule = submodule_paths.contains(&file.path);
+                            changed_file_row(file, stats, selected, submodule)
                                 .id(("file-row", ix))
                                 .on_click(move |event: &ClickEvent, _window, cx| {
                                     let path = path.clone();
@@ -1127,6 +1135,7 @@ fn changed_file_row(
     file: &ChangedFile,
     stats: Option<crate::vcs::LineStats>,
     selected: bool,
+    submodule: bool,
 ) -> Div {
     let path = file.display_path();
     let (dir, name) = match path.rsplit_once('/') {
@@ -1169,6 +1178,19 @@ fn changed_file_row(
                 .text_color(rgb(theme::TEXT_DIM))
                 .child(dir),
         )
+        .when(submodule, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .px(px(5.))
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_STRONG))
+                    .text_size(px(10.5))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("submodule"),
+            )
+        })
         .when_some(stats, |el, stats| el.child(line_stats(stats)))
 }
 

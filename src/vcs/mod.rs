@@ -273,6 +273,51 @@ pub struct Branch {
     pub summary: String,
 }
 
+/// A Git submodule of the repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Submodule {
+    /// The name in `.gitmodules` (often the path).
+    pub name: String,
+    /// Where it lives, relative to the repository root.
+    pub path: String,
+    /// As written in `.gitmodules`.
+    pub url: String,
+    /// The commit the repository records for it (in the index).
+    pub recorded: Option<String>,
+    /// The commit checked out in it; None until it is initialized.
+    pub checked_out: Option<String>,
+    /// The submodule has uncommitted changes to tracked files.
+    pub modified: bool,
+    /// The submodule has untracked files.
+    pub untracked: bool,
+}
+
+impl Submodule {
+    pub fn initialized(&self) -> bool {
+        self.checked_out.is_some()
+    }
+
+    /// Checked out at a different commit than the one recorded.
+    pub fn moved(&self) -> bool {
+        self.checked_out.is_some() && self.recorded != self.checked_out
+    }
+
+    /// A short state for display.
+    pub fn state_label(&self) -> &'static str {
+        if !self.initialized() {
+            "not initialized"
+        } else if self.moved() {
+            "new commits"
+        } else if self.modified {
+            "modified"
+        } else if self.untracked {
+            "untracked files"
+        } else {
+            "up to date"
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Stash {
     /// Display reference, e.g. `stash@{0}`.
@@ -390,6 +435,8 @@ pub struct RepoSnapshot {
     pub branches: Vec<Branch>,
     pub tags: Vec<String>,
     pub stashes: Vec<Stash>,
+    /// Git submodules (none for jj, which has no submodules).
+    pub submodules: Vec<Submodule>,
     pub operations: Vec<OpEntry>,
     pub remotes: Vec<RemoteInfo>,
     pub status_note: Option<String>,
@@ -522,6 +569,14 @@ pub enum GitOp {
     SkipOperation(InProgressKind),
     /// Rewrite the commit-graph file (Repository Settings maintenance).
     WriteCommitGraph,
+    /// `git submodule update [--init] --recursive` for `paths` (all when
+    /// empty): check out each submodule's recorded commit.
+    SubmoduleUpdate {
+        paths: Vec<String>,
+        init: bool,
+    },
+    /// Unstage a submodule's new commit and check out the recorded one.
+    ResetSubmodule(String),
 }
 
 /// Operations only meaningful for Jujutsu repositories.
@@ -814,7 +869,8 @@ pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
 }
 
 /// Clone a repository from `url` into `dest` using `git clone`.
-pub fn clone_repo(url: &str, dest: &Path) -> Result<String, String> {
+/// `git clone`, with `--recurse-submodules` when `submodules` is set.
+pub fn clone_repo(url: &str, dest: &Path, submodules: bool) -> Result<String, String> {
     let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dest_abs = if dest.is_absolute() {
         dest.to_path_buf()
@@ -831,12 +887,15 @@ pub fn clone_repo(url: &str, dest: &Path) -> Result<String, String> {
             dest.display()
         ));
     }
-    let args = vec![
-        "clone".to_string(),
+    let mut args = vec!["clone".to_string()];
+    if submodules {
+        args.push("--recurse-submodules".to_string());
+    }
+    args.extend([
         "--".to_string(),
         url.to_string(),
         dest_abs.display().to_string(),
-    ];
+    ]);
     // Clone target is not an existing repository yet: skip the repo lock and
     // key the working directory to the destination's parent.
     let policy = CommandPolicy {
@@ -1768,7 +1827,12 @@ fn apply_test_env(cmd: &mut Command) {
     cmd.env("GIT_CONFIG_GLOBAL", empty)
         .env("GIT_CONFIG_SYSTEM", empty)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("JJ_CONFIG", empty);
+        .env("JJ_CONFIG", empty)
+        // Test submodules are cloned from local paths, which git refuses
+        // by default.
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
+        .env("GIT_CONFIG_VALUE_0", "always");
 }
 
 #[cfg(windows)]
@@ -2347,6 +2411,115 @@ mod tests {
     }
 
     #[test]
+    fn submodules_are_listed_updated_and_reset() {
+        let (lib_dir, _lib) = git_repo_with("sub-lib", &[("lib.txt", b"v1\n")]);
+        let (dir, repo) = git_repo_with("sub-parent", &[("app.txt", b"app\n")]);
+        let git = |dir: &Path, args: &[&str]| {
+            let out = git_cmd(dir, args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let url = lib_dir.display().to_string();
+        git(
+            &dir,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &url,
+                "libs/lib",
+            ],
+        );
+        git(&dir, &["commit", "-qm", "Add lib"]);
+
+        let snap = load(&repo).unwrap();
+        assert_eq!(snap.submodules.len(), 1, "{:?}", snap.submodules);
+        let sub = &snap.submodules[0];
+        assert_eq!(
+            (sub.path.as_str(), sub.name.as_str(), sub.url.as_str()),
+            ("libs/lib", "libs/lib", url.as_str())
+        );
+        assert!(sub.initialized() && !sub.moved());
+        assert_eq!(sub.state_label(), "up to date");
+        assert!(snap.files.is_empty(), "{:?}", snap.files);
+
+        // A commit inside the submodule: new commits, and a gitlink diff.
+        let inner = dir.join("libs/lib");
+        std::fs::write(inner.join("lib.txt"), "v2\n").unwrap();
+        git(
+            &inner,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@x",
+                "commit",
+                "-qam",
+                "v2",
+            ],
+        );
+        let snap = load(&repo).unwrap();
+        assert_eq!(snap.submodules[0].state_label(), "new commits");
+        let entry = snap
+            .files
+            .iter()
+            .find(|f| f.path == "libs/lib")
+            .expect("gitlink entry");
+        let diff = diff_text(load_working_file_diff(&repo, entry).unwrap());
+        assert!(
+            diff.contains("-Subproject commit") && diff.contains("+Subproject commit"),
+            "{diff}"
+        );
+
+        // Reset: back to the recorded commit.
+        run_op(
+            &repo,
+            &Op::Git(GitOp::ResetSubmodule("libs/lib".to_string())),
+        )
+        .unwrap();
+        let snap = load(&repo).unwrap();
+        assert_eq!(snap.submodules[0].state_label(), "up to date");
+
+        // Edits inside it.
+        std::fs::write(inner.join("lib.txt"), "edited\n").unwrap();
+        let snap = load(&repo).unwrap();
+        assert!(snap.submodules[0].modified, "{:?}", snap.submodules[0]);
+        assert_eq!(snap.submodules[0].state_label(), "modified");
+        std::fs::write(inner.join("lib.txt"), "v1\n").unwrap();
+
+        // A clone without submodules lists it as not initialized; updating
+        // with init checks it out. With submodules it is there at once.
+        let plain = temp_dir("sub-clone-plain");
+        clone_repo(&dir.display().to_string(), &plain.join("c"), false).unwrap();
+        let cloned = detect(&plain.join("c")).unwrap();
+        let snap = load(&cloned).unwrap();
+        assert_eq!(snap.submodules[0].state_label(), "not initialized");
+        run_op(
+            &cloned,
+            &Op::Git(GitOp::SubmoduleUpdate {
+                paths: vec!["libs/lib".to_string()],
+                init: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            load(&cloned).unwrap().submodules[0].state_label(),
+            "up to date"
+        );
+        let full = temp_dir("sub-clone-full");
+        clone_repo(&dir.display().to_string(), &full.join("c"), true).unwrap();
+        let snap = load(&detect(&full.join("c")).unwrap()).unwrap();
+        assert!(snap.submodules[0].initialized());
+        assert!(full.join("c/libs/lib/lib.txt").is_file());
+    }
+
+    #[test]
     fn file_actions_treat_paths_literally() {
         let (dir, repo) = git_repo_with(
             "literal-paths",
@@ -2886,7 +3059,7 @@ mod tests {
         // Clone the local Git repository.
         let clone_dir = temp_dir("clone-git");
         std::fs::remove_dir_all(&*clone_dir).unwrap();
-        clone_repo(&git_dir.display().to_string(), &clone_dir).unwrap();
+        clone_repo(&git_dir.display().to_string(), &clone_dir, true).unwrap();
         let cloned = detect(&clone_dir).unwrap();
         assert_eq!(cloned.kind, VcsKind::Git);
 
@@ -3006,7 +3179,7 @@ mod tests {
 
         let clone = temp_dir("remote-clone");
         std::fs::remove_dir_all(&*clone).unwrap();
-        clone_repo(&source.display().to_string(), &clone).unwrap();
+        clone_repo(&source.display().to_string(), &clone, true).unwrap();
         let repo = detect(&clone).unwrap();
         let snap = load(&repo).unwrap();
         assert!(

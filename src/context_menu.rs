@@ -53,6 +53,14 @@ pub enum MenuAction {
     RequestClearStashes,
     ShowOperations,
     JjUndo,
+    /// Open a submodule (by path) in its own tab.
+    OpenSubmodule(String),
+    /// Check out the recorded commit of the submodules at these paths (all
+    /// when empty), cloning them first with `init`.
+    UpdateSubmodules {
+        paths: Vec<String>,
+        init: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +152,10 @@ pub struct SidebarMenuContext<'a> {
     pub current_branch: Option<&'a str>,
     pub remote_url: Option<&'a str>,
     pub has_stashes: bool,
+    /// The submodule of a submodule row.
+    pub submodule: Option<&'a crate::vcs::Submodule>,
+    /// Any submodule is not initialized yet (for the section menu).
+    pub uninitialized_submodules: bool,
 }
 
 /// The right-click menu of a sidebar row; empty when it has none.
@@ -309,6 +321,60 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             MenuEntry::item("Show Operation Log", MenuAction::ShowOperations),
             MenuEntry::item("Undo Last Operation", MenuAction::JjUndo),
         ],
+        (SidebarItem::Submodule(path), _) => {
+            let initialized = ctx.submodule.is_some_and(|s| s.initialized());
+            let mut entries = Vec::new();
+            if initialized {
+                entries.push(MenuEntry::item(
+                    "Open Submodule",
+                    MenuAction::OpenSubmodule(path.clone()),
+                ));
+                entries.push(MenuEntry::item(
+                    "Update (Check Out Recorded Commit)",
+                    MenuAction::UpdateSubmodules {
+                        paths: vec![path.clone()],
+                        init: false,
+                    },
+                ));
+            } else {
+                entries.push(MenuEntry::item(
+                    "Initialize and Update",
+                    MenuAction::UpdateSubmodules {
+                        paths: vec![path.clone()],
+                        init: true,
+                    },
+                ));
+            }
+            entries.push(MenuEntry::Separator);
+            entries.push(copy("Copy Path", "submodule path", path));
+            if let Some(url) = ctx
+                .submodule
+                .map(|s| s.url.as_str())
+                .filter(|u| !u.is_empty())
+            {
+                entries.push(copy("Copy URL", "submodule URL", url));
+            }
+            entries
+        }
+        (SidebarItem::Header(SectionKey::Submodules), _) => {
+            let mut entries = vec![MenuEntry::item(
+                "Update All Submodules",
+                MenuAction::UpdateSubmodules {
+                    paths: Vec::new(),
+                    init: false,
+                },
+            )];
+            if ctx.uninitialized_submodules {
+                entries.push(MenuEntry::item(
+                    "Initialize and Update All",
+                    MenuAction::UpdateSubmodules {
+                        paths: Vec::new(),
+                        init: true,
+                    },
+                ));
+            }
+            entries
+        }
         (SidebarItem::Header(SectionKey::Tags), _) | (SidebarItem::Folder, _) => Vec::new(),
     }
 }
@@ -736,6 +802,8 @@ mod tests {
             current_branch: Some("main"),
             remote_url: Some("https://example.invalid/r.git"),
             has_stashes: true,
+            submodule: None,
+            uninitialized_submodules: false,
         };
         let branch = SidebarItem::LocalBranch {
             name: "feature/x".to_string(),
@@ -770,6 +838,8 @@ mod tests {
             current_branch: None,
             remote_url: None,
             has_stashes: false,
+            submodule: None,
+            uninitialized_submodules: false,
         };
         let ops = sidebar_menu(&SidebarItem::Operations, &jj);
         assert_eq!(

@@ -156,6 +156,25 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
 - Operation results and errors appear as dismissible toast notifications and
   in the status bar.
 
+### Submodules
+Git submodules appear in the sidebar's **Submodules** section with their
+state: not initialized, new commits (checked out at a different commit than
+the repository records), modified, or untracked files. They are read from
+`.gitmodules`, the index and each submodule's HEAD, without extra `git`
+processes.
+- Right-click a submodule: **Open Submodule** (also a double-click) opens it
+  in its own tab; **Update** checks out the recorded commit; **Initialize and
+  Update** clones one that is not initialized; copy its path or URL. The
+  section's menu updates (or initializes) them all, as does the palette's
+  **Update Submodules**. Updates run `git submodule update --recursive`.
+- In Local Changes a changed submodule is tagged `submodule` and its diff
+  shows the `Subproject commit` change (stage it like a file). Discard resets
+  it: unstages the new commit and checks out the recorded one; edits inside
+  the submodule are not discarded (open it for that).
+- The Clone dialog clones submodules too unless you untick it.
+- Commits made inside a submodule refresh the parent repository's view.
+- Jujutsu has no submodule support, so jj repositories show none.
+
 ### Repository Settings
 Sidebar entry (and palette command) for the repository's own settings,
 stored in `.git/config` (`git config --local`) or jj's per-repository config

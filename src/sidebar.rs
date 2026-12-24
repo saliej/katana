@@ -227,6 +227,7 @@ fn sidebar_row(row: &SidebarRow, selected: bool) -> Div {
         SidebarItem::Tag(_) => (Some(ui::Icon::Tag), false),
         SidebarItem::Stash { .. } => (Some(ui::Icon::Stash), false),
         SidebarItem::Operations => (Some(ui::Icon::History), false),
+        SidebarItem::Submodule(_) => (Some(ui::Icon::Repository), false),
         SidebarItem::Header(_) | SidebarItem::Folder => (None, false),
     };
     let text_color = if is_header || current || selected {
@@ -266,6 +267,20 @@ fn sidebar_row(row: &SidebarRow, selected: bool) -> Div {
             .text_ellipsis()
             .child(row.label.clone()),
     );
+    if let Some(note) = &row.note {
+        el = el.child(
+            div()
+                .flex_none()
+                .text_size(px(11.))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(rgb(if note == "not initialized" {
+                    theme::TEXT_DIM
+                } else {
+                    theme::YELLOW
+                }))
+                .child(note.clone()),
+        );
+    }
     if let Some(count) = row.count {
         el = el.child(
             div()

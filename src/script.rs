@@ -1598,6 +1598,7 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                         "label": r.label,
                         "depth": r.depth,
                         "expanded": r.expanded,
+                        "note": r.note,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1689,6 +1690,14 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                 "in_progress": view.snapshot.in_progress.map(|kind| kind.name()),
                 "settings_page": settings_page,
                 "remote_tests": remote_tests,
+                "submodules": view.snapshot.submodules.iter().map(|s| json!({
+                    "path": s.path,
+                    "name": s.name,
+                    "url": s.url,
+                    "state": s.state_label(),
+                    "recorded": s.recorded,
+                    "checked_out": s.checked_out,
+                })).collect::<Vec<_>>(),
             });
             if let (Value::Object(tab), Value::Object(rest)) = (&mut tab, rest) {
                 tab.extend(rest);

@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use crate::file_tree::FileTree;
-use crate::vcs::{Branch, RemoteInfo, Stash, VcsKind};
+use crate::vcs::{Branch, RemoteInfo, Stash, Submodule, VcsKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectionKey {
@@ -17,6 +17,7 @@ pub enum SectionKey {
     Remotes,
     Tags,
     Stashes,
+    Submodules,
 }
 
 impl SectionKey {
@@ -26,6 +27,7 @@ impl SectionKey {
             SectionKey::Remotes => "section:remotes",
             SectionKey::Tags => "section:tags",
             SectionKey::Stashes => "section:stashes",
+            SectionKey::Submodules => "section:submodules",
         }
     }
 }
@@ -50,6 +52,8 @@ pub enum SidebarItem {
     },
     /// jj only: the operation log, in place of stashes.
     Operations,
+    /// A Git submodule, by path.
+    Submodule(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +66,8 @@ pub struct SidebarRow {
     pub expandable: bool,
     pub expanded: bool,
     pub count: Option<usize>,
+    /// A short state shown after the label (submodules).
+    pub note: Option<String>,
 }
 
 pub struct SidebarInput<'a> {
@@ -70,6 +76,7 @@ pub struct SidebarInput<'a> {
     pub remotes: &'a [RemoteInfo],
     pub tags: &'a [String],
     pub stashes: &'a [Stash],
+    pub submodules: &'a [Submodule],
 }
 
 /// Keys of the tree nodes open in a fresh view: the Branches, Remotes and
@@ -79,6 +86,7 @@ pub fn default_expanded(input: &SidebarInput) -> HashSet<String> {
         SectionKey::Branches.key(),
         SectionKey::Remotes.key(),
         SectionKey::Stashes.key(),
+        SectionKey::Submodules.key(),
     ]
     .into_iter()
     .map(str::to_string)
@@ -138,6 +146,7 @@ pub fn build_rows(
             expandable: true,
             expanded: open,
             count: Some(count),
+            note: None,
         });
         open
     };
@@ -230,6 +239,7 @@ pub fn build_rows(
                 expandable: !branches.is_empty(),
                 expanded: open && !branches.is_empty(),
                 count: None,
+                note: None,
             });
             if open {
                 push_grouped(
@@ -290,6 +300,7 @@ pub fn build_rows(
                         expandable: false,
                         expanded: false,
                         count: None,
+                        note: None,
                     });
                 }
             }
@@ -304,8 +315,38 @@ pub fn build_rows(
                     expandable: false,
                     expanded: false,
                     count: None,
+                    note: None,
                 });
             }
+        }
+    }
+
+    // Submodules (jj has none), with their state.
+    let submodules: Vec<&Submodule> = input
+        .submodules
+        .iter()
+        .filter(|s| matches(&s.path) || matches(&s.name))
+        .collect();
+    if !submodules.is_empty()
+        && header(
+            &mut rows,
+            SectionKey::Submodules,
+            "Submodules",
+            submodules.len(),
+        )
+    {
+        for submodule in submodules {
+            let state = submodule.state_label();
+            rows.push(SidebarRow {
+                key: format!("submodule:{}", submodule.path),
+                label: submodule.path.clone(),
+                depth: 1,
+                item: SidebarItem::Submodule(submodule.path.clone()),
+                expandable: false,
+                expanded: false,
+                count: None,
+                note: (state != "up to date").then(|| state.to_string()),
+            });
         }
     }
     rows
@@ -341,6 +382,7 @@ fn push_grouped<'a>(
                 item: SidebarItem::Folder,
                 expandable: true,
                 count: None,
+                note: None,
             });
         } else if let Some(item) = leaf(&row.path) {
             rows.push(SidebarRow {
@@ -351,6 +393,7 @@ fn push_grouped<'a>(
                 expandable: false,
                 expanded: false,
                 count: None,
+                note: None,
             });
         }
     }
@@ -383,6 +426,7 @@ mod tests {
             remotes: &[],
             tags,
             stashes: &[],
+            submodules: &[],
         }
     }
 
@@ -467,6 +511,7 @@ mod tests {
             remotes: &[],
             tags: &[],
             stashes: &[],
+            submodules: &[],
         };
         let mut expanded = default_expanded(&input);
         expanded.insert("remote:origin".to_string());
