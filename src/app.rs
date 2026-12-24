@@ -1,11 +1,5 @@
 //! Application shell: tabbed repositories, command palette, dialogs and toasts.
-
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use gpui::prelude::*;
-use gpui::*;
 
 use crate::repo_view::{ConfirmDialog, ConfirmKind, PromptDialog, PromptKind, RepoEvent, RepoView};
 use crate::script::{ScriptConfig, ScriptState};
@@ -13,6 +7,10 @@ use crate::session::{self, Session};
 use crate::settings::{DetailPosition, Settings};
 use crate::ui::{Down, Editor, Enter, Up};
 use crate::vcs::{self, BlameLine, Commit, Repo, ResetMode, VcsKind};
+use gpui::prelude::*;
+use gpui::*;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 actions!(
     katana,
@@ -68,6 +66,18 @@ pub struct FileHistoryDialog {
     pub commits: Vec<Commit>,
 }
 
+/// Choosing files of a jj change to split off or squash into the parent.
+#[derive(Clone)]
+pub struct FilesDialog {
+    pub tab: Entity<RepoView>,
+    pub rev: String,
+    /// One entry per file, or per rename (both its paths).
+    pub files: Vec<crate::vcs::jj::ChangedEntry>,
+    pub checked: Vec<bool>,
+    /// The description of the part split off.
+    pub message: Entity<Editor>,
+}
+
 /// Editing the description of a jj change.
 #[derive(Clone)]
 pub struct DescribeDialog {
@@ -107,6 +117,7 @@ pub enum Overlay {
     Confirm(ConfirmDialog),
     Clone(CloneDialog),
     AddRemote(AddRemoteDialog),
+    Files(FilesDialog),
     Describe(DescribeDialog),
     Blame(BlameDialog),
     FileHistory(FileHistoryDialog),
@@ -781,6 +792,24 @@ impl KatanaApp {
                 }));
                 cx.notify();
             }
+            RepoEvent::ChooseFiles { tab, rev, files } => {
+                // Moved on while it loaded (another tab or dialog): drop it.
+                if app.overlay.is_some() || app.active_view().as_ref() != Some(tab) {
+                    return;
+                }
+                let message =
+                    cx.new(|cx| Editor::new("Description of the part split off", false, cx));
+                app.invalidate_overlay_request();
+                app.pending_focus = Some(message.read(cx).focus_handle.clone());
+                app.overlay = Some(Overlay::Files(FilesDialog {
+                    tab: tab.clone(),
+                    rev: rev.clone(),
+                    checked: vec![false; files.len()],
+                    files: files.clone(),
+                    message,
+                }));
+                cx.notify();
+            }
             RepoEvent::Prompt(dialog) => {
                 app.invalidate_overlay_request();
                 app.pending_focus = Some(dialog.input.read(cx).focus_handle.clone());
@@ -919,7 +948,6 @@ impl KatanaApp {
     // ------------------------------------------------------------------
     // Open repository dialog
     // ------------------------------------------------------------------
-
     fn make_open_dialog(dir: PathBuf, cx: &mut Context<Self>) -> OpenDialog {
         let path_text = dir.display().to_string();
         let path_input = cx.new(|cx| Editor::new("Path to repository…", false, cx));
@@ -1048,7 +1076,6 @@ impl KatanaApp {
     // ------------------------------------------------------------------
     // Prompt / confirm dialogs
     // ------------------------------------------------------------------
-
     pub(crate) fn submit_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(Overlay::Prompt(dialog)) = &self.overlay
             && matches!(dialog.kind, PromptKind::Init { .. })
@@ -1090,6 +1117,14 @@ impl KatanaApp {
             PromptKind::JjRebase { tab, mode, rev } => {
                 let started =
                     tab.update(cx, |view, cx| view.jj_rebase(mode, rev, value.clone(), cx));
+                if !started {
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
+            PromptKind::SquashInto { tab, rev } => {
+                let started = tab.update(cx, |view, cx| {
+                    view.jj_squash_into(rev, Some(value.clone()), Vec::new(), cx)
+                });
                 if !started {
                     self.overlay = Some(Overlay::Prompt(reopen));
                 }
@@ -1307,7 +1342,6 @@ impl KatanaApp {
     // ------------------------------------------------------------------
     // Clone / init / blame / file history / command log
     // ------------------------------------------------------------------
-
     fn open_add_remote_dialog(&mut self, tab: Entity<RepoView>, cx: &mut Context<Self>) {
         let existing: Vec<String> = tab
             .read(cx)
@@ -1334,6 +1368,49 @@ impl KatanaApp {
             default_name,
             error: None,
         }));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_file_choice(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(Overlay::Files(dialog)) = &mut self.overlay
+            && let Some(checked) = dialog.checked.get_mut(index)
+        {
+            *checked = !*checked;
+            cx.notify();
+        }
+    }
+
+    /// Split the ticked files off (`split`), or squash them into the
+    /// parent. The dialog stays open when nothing could start.
+    pub(crate) fn submit_files(&mut self, split: bool, cx: &mut Context<Self>) {
+        let Some(Overlay::Files(dialog)) = self.overlay.take() else {
+            return;
+        };
+        let paths: Vec<String> = dialog
+            .files
+            .iter()
+            .zip(&dialog.checked)
+            .filter(|(_, checked)| **checked)
+            .flat_map(|(entry, _)| entry.paths.clone())
+            .collect();
+        let message = dialog.message.read(cx).text().to_string();
+        let started = dialog.tab.update(cx, |view, cx| {
+            if paths.is_empty() {
+                view.emit_toast("Tick the files first".to_string(), true, cx);
+                false
+            } else if split {
+                view.jj_split(dialog.rev.clone(), message, paths, cx)
+            } else {
+                view.jj_squash_into(dialog.rev.clone(), None, paths, cx)
+            }
+        });
+        if started {
+            if let Some(view) = self.active_view() {
+                self.pending_focus = Some(view.read(cx).focus_handle());
+            }
+        } else {
+            self.overlay = Some(Overlay::Files(dialog));
+        }
         cx.notify();
     }
 
@@ -1643,7 +1720,6 @@ impl KatanaApp {
     // ------------------------------------------------------------------
     // Command palette
     // ------------------------------------------------------------------
-
     pub(crate) fn open_palette(&mut self, cx: &mut Context<Self>) {
         self.palette_input.update(cx, |ed, cx| ed.set_text("", cx));
         self.palette_selection = 0;
@@ -2607,7 +2683,6 @@ impl KatanaApp {
     // ------------------------------------------------------------------
     // Action handlers (bound to keys)
     // ------------------------------------------------------------------
-
     pub(crate) fn on_quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_quit_if_busy(cx) {
             cx.quit();
@@ -2725,6 +2800,7 @@ impl KatanaApp {
             Some(Overlay::AddRemote(_)) => self.submit_add_remote(cx),
             // Enter adds a line; Ctrl+Enter (or Save) submits.
             Some(Overlay::Describe(_)) => {}
+            Some(Overlay::Files(_)) => self.submit_files(true, cx),
             Some(Overlay::Help)
             | Some(Overlay::Blame(_))
             | Some(Overlay::FileHistory(_))
@@ -2780,11 +2856,13 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::PushBookmark { tab, .. }
             | PromptKind::MoveBookmark { tab, .. }
             | PromptKind::RenameBookmark { tab, .. }
-            | PromptKind::JjRebase { tab, .. } => tab == view,
+            | PromptKind::JjRebase { tab, .. }
+            | PromptKind::SquashInto { tab, .. } => tab == view,
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,
         Overlay::Describe(dialog) => &dialog.tab == view,
+        Overlay::Files(dialog) => &dialog.tab == view,
         Overlay::Confirm(dialog) => match &dialog.kind {
             ConfirmKind::DiscardFile { tab, .. }
             | ConfirmKind::RestoreJjFile { tab, .. }

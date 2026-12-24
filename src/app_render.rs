@@ -1,9 +1,5 @@
 //! Top-level rendering for `KatanaApp`: tab bar, welcome screen, overlays, toasts.
-
 use std::path::Path;
-
-use gpui::prelude::*;
-use gpui::*;
 
 use crate::app::{
     KatanaApp, Overlay, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
@@ -12,6 +8,8 @@ use crate::app::{
 use crate::theme;
 use crate::ui;
 use crate::vcs::{self, Commit, VcsKind};
+use gpui::prelude::*;
+use gpui::*;
 
 impl Render for KatanaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -369,6 +367,7 @@ impl KatanaApp {
             Overlay::AddRemote(dialog) => self.render_add_remote_overlay(dialog, window, cx),
             Overlay::Clone(dialog) => self.render_clone_overlay(dialog, window, cx),
             Overlay::Describe(dialog) => self.render_describe_overlay(dialog, window, cx),
+            Overlay::Files(dialog) => self.render_files_overlay(dialog, window, cx),
             Overlay::Blame(dialog) => {
                 let dialog = crate::app::BlameDialog {
                     path: dialog.path,
@@ -1212,6 +1211,129 @@ impl KatanaApp {
 }
 
 impl KatanaApp {
+    fn render_files_overlay(
+        &mut self,
+        dialog: crate::app::FilesDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ticked = dialog.checked.iter().filter(|c| **c).count();
+        let mut list = div()
+            .id("files-choice")
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .rounded(px(6.));
+        for (ix, (entry, checked)) in dialog.files.iter().zip(&dialog.checked).enumerate() {
+            let checked = *checked;
+            list = list.child(
+                div()
+                    .id(("file-choice", ix))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex_none()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if checked {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_STRONG
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(checked, |el| el.child(ui::check_mark(theme::ACCENT))),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(12.))
+                            .child(entry.label.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.toggle_file_choice(ix, cx)
+                    })),
+            );
+        }
+        let panel = div()
+            .w(px(560.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(rgb(theme::BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_STRONG))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(format!("Split or squash files of {}", dialog.rev.chars().take(8).collect::<String>())),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Tick files, then Split Off (they stay in this change, which takes the description below; the rest moves to a new change on top, keeping the current description), or Squash them into the parent."),
+            )
+            .child(list)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("Description (Split Off only)"),
+            )
+            .child(ui::input_view(dialog.message, window, cx, None, px(32.)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!("{ticked} of {} ticked", dialog.files.len())),
+                    )
+                    .child(
+                        ui::pill_button("files-cancel", "Cancel", false, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.overlay = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::pill_button("files-squash", "Squash Into Parent", false, ticked == 0)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.submit_files(false, cx)
+                            })),
+                    )
+                    .child(
+                        ui::pill_button("files-split", "Split Off", true, ticked == 0).on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_files(true, cx)),
+                        ),
+                    ),
+            );
+        modal_backdrop(panel.into_any_element())
+    }
+
     fn render_describe_overlay(
         &mut self,
         dialog: crate::app::DescribeDialog,

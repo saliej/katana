@@ -1,5 +1,4 @@
 //! Jujutsu backend: talks to the `jj` CLI.
-
 use std::path::Path;
 
 use super::*;
@@ -412,6 +411,44 @@ fn exact_file(path: &str) -> String {
         "root-file:\"{}\"",
         path.replace('\\', "\\\\").replace('"', "\\\"")
     )
+}
+
+/// A file a change touches, as one choice: a rename has two paths (it
+/// must move as a whole, or it splits into a copy and a delete).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedEntry {
+    /// `path`, or `old -> new` for a rename.
+    pub label: String,
+    pub paths: Vec<String>,
+}
+
+/// The files a change touches (snapshotting first, so `@` is current).
+pub fn changed_paths(repo: &Repo, rev: &str) -> Result<Vec<ChangedEntry>, String> {
+    validate_rev(rev)?;
+    let template = r#"self.diff().files().map(|f| f.source().path() ++ "\x1c" ++ f.target().path()).join("\x1d")"#;
+    let out = jj_str(
+        &repo.path,
+        &["log", "--no-graph", "-r", rev.trim(), "-T", template],
+    )?;
+    Ok(out
+        .trim_end_matches('\n')
+        .split('\x1d')
+        .filter(|e| !e.trim().is_empty())
+        .map(|entry| {
+            let (source, target) = entry.split_once('\x1c').unwrap_or((entry, entry));
+            if source == target {
+                ChangedEntry {
+                    label: target.to_string(),
+                    paths: vec![target.to_string()],
+                }
+            } else {
+                ChangedEntry {
+                    label: format!("{source} -> {target}"),
+                    paths: vec![source.to_string(), target.to_string()],
+                }
+            }
+        })
+        .collect())
 }
 
 pub fn commit_files(repo: &Repo, rev: &str) -> Result<Vec<String>, String> {
@@ -881,6 +918,66 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
                     new.join(", ")
                 )
             })
+        }
+        JjOp::SquashInto { from, into, paths } => {
+            validate_rev(from)?;
+            let mut args: Vec<String> = vec!["squash".to_string()];
+            match into {
+                Some(into) => {
+                    validate_rev(into)?;
+                    args.extend([
+                        "--from".into(),
+                        from.trim().into(),
+                        "--into".into(),
+                        into.trim().into(),
+                    ]);
+                }
+                None => args.extend(["-r".into(), from.trim().into()]),
+            }
+            if !paths.is_empty() {
+                args.push("--".to_string());
+                args.extend(paths.iter().map(|p| exact_file(p)));
+            }
+            let mut full = vec!["--color=never".to_string()];
+            full.extend(args);
+            combined_output(cwd, "jj", &full)
+        }
+        JjOp::Split {
+            rev,
+            message,
+            paths,
+        } => {
+            validate_rev(rev)?;
+            if paths.is_empty() {
+                return Err("Choose the files to split off".to_string());
+            }
+            if message.trim().is_empty() {
+                return Err("Describe the part split off".to_string());
+            }
+            // The list may be stale (the working copy changed since the
+            // dialog opened): splitting paths the change no longer touches
+            // would make an empty change.
+            let current: Vec<String> = changed_paths(repo, rev)?
+                .into_iter()
+                .flat_map(|entry| entry.paths)
+                .collect();
+            if !paths.iter().any(|p| current.contains(p)) {
+                return Err("Those files are no longer changed there: open Split again".to_string());
+            }
+            let mut args: Vec<String> = vec![
+                "--color=never".to_string(),
+                "split".to_string(),
+                "-r".to_string(),
+                rev.trim().to_string(),
+                format!("--message={}", message.trim_end()),
+                "--".to_string(),
+            ];
+            args.extend(paths.iter().map(|p| exact_file(p)));
+            combined_output(cwd, "jj", &args)
+        }
+        JjOp::Absorb(from) => {
+            validate_rev(from)?;
+            jj_combined(cwd, &["absorb", "--from", from.trim()])
         }
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),
         JjOp::PushBookmark {

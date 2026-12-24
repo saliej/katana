@@ -2,9 +2,10 @@
 //!
 //! Git startup reads use gix with a CLI fallback. Writes, patches, and
 //! Jujutsu operations use the installed command-line tools.
-
 pub mod config;
+
 pub mod git;
+
 pub mod jj;
 
 use std::collections::{HashMap, HashSet};
@@ -672,6 +673,24 @@ pub enum JjOp {
     NewChild(String),
     GitFetch,
     GitPush,
+    /// Move changes from `from` into `into` (its parent when None), all of
+    /// them or only `paths`. jj combines the descriptions.
+    SquashInto {
+        from: String,
+        into: Option<String>,
+        paths: Vec<String>,
+    },
+    /// Split `paths` of change `rev` off, described as `message`: they keep
+    /// the change id (jj's choice); the rest becomes a new change on top,
+    /// keeping the original description.
+    Split {
+        rev: String,
+        message: String,
+        paths: Vec<String>,
+    },
+    /// Move each line change of `from` into the ancestor that last touched
+    /// that line (`jj absorb`).
+    Absorb(String),
     /// Push one bookmark, creating (and tracking) it on the remote if it is
     /// new, then the tracked bookmarks as a plain push would.
     PushBookmark {

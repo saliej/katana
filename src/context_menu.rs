@@ -3,8 +3,8 @@
 //!
 //! Every action maps onto an existing `RepoView` operation; destructive ones
 //! go through the same confirmation dialogs as before.
-
 use crate::sidebar_tree::{SectionKey, SidebarItem};
+
 use crate::vcs::{Branch, Commit, RefKind, ResetMode, VcsKind};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +39,14 @@ pub enum MenuAction {
         id: String,
         label: String,
     },
+    /// jj: squash a change into its parent.
+    JjSquashIntoParent(String),
+    /// jj: ask which change to squash into.
+    JjSquashInto(String),
+    /// jj: choose files of a change to split off or squash.
+    JjChooseFiles(String),
+    /// jj: move line changes into the ancestors that last touched them.
+    JjAbsorb(String),
     /// jj: push a bookmark (creating it on the remote if new).
     JjPushBookmark(String),
     /// jj: point a bookmark at a change (by change id).
@@ -777,10 +785,29 @@ fn jj_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
                 "Its Branch Onto...",
                 MenuAction::JjRebaseOnto {
                     mode: JjRebaseMode::Branch,
-                    rev: change,
+                    rev: change.clone(),
                 },
             ),
         ],
+    ));
+    entries.push(MenuEntry::submenu(
+        "Squash",
+        vec![
+            MenuEntry::item(
+                "Into Parent",
+                MenuAction::JjSquashIntoParent(change.clone()),
+            ),
+            MenuEntry::item("Into...", MenuAction::JjSquashInto(change.clone())),
+            MenuEntry::item("Choose Files...", MenuAction::JjChooseFiles(change.clone())),
+        ],
+    ));
+    entries.push(MenuEntry::item(
+        "Split...",
+        MenuAction::JjChooseFiles(change.clone()),
+    ));
+    entries.push(MenuEntry::item(
+        "Absorb Into Ancestors",
+        MenuAction::JjAbsorb(change),
     ));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(

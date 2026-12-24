@@ -1,13 +1,5 @@
 //! Per-repository view state, background operations and events.
-
 use std::collections::{HashMap, HashSet};
-
-use futures::StreamExt;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-
-use gpui::prelude::*;
-use gpui::*;
 
 use crate::context_menu::{MenuAction, MenuContext, MenuEntry};
 use crate::diff::DiffFile;
@@ -20,6 +12,11 @@ use crate::vcs::{
     self, ChangedFile, Commit, FileStatus, GitOp, InProgressKind, JjOp, Op, Repo, RepoSnapshot,
     ResetMode, SharedOp, VcsKind,
 };
+use futures::StreamExt;
+use gpui::prelude::*;
+use gpui::*;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -187,7 +184,9 @@ pub enum ChangeSide {
 
 /// Sidebar keys of the two top entries.
 pub(crate) const SIDEBAR_CHANGES: &str = "view:changes";
+
 pub(crate) const SIDEBAR_HISTORY: &str = "view:history";
+
 pub(crate) const SIDEBAR_SETTINGS: &str = "view:settings";
 
 /// An open commit context menu.
@@ -433,6 +432,10 @@ pub enum PromptKind {
         tab: Entity<RepoView>,
         branch: String,
     },
+    SquashInto {
+        tab: Entity<RepoView>,
+        rev: String,
+    },
     PushBookmark {
         tab: Entity<RepoView>,
         /// The resolved push remote (None when ambiguous).
@@ -475,6 +478,12 @@ pub enum RepoEvent {
     Prompt(PromptDialog),
     /// Open the Add Remote dialog for this tab.
     AddRemote(Entity<RepoView>),
+    /// Open the dialog choosing files of a jj change to split or squash.
+    ChooseFiles {
+        tab: Entity<RepoView>,
+        rev: String,
+        files: Vec<crate::vcs::jj::ChangedEntry>,
+    },
     /// Open (or switch to) the repository at this path in a tab.
     OpenRepository(std::path::PathBuf),
     /// Open the description editor of a jj change.
@@ -715,7 +724,6 @@ impl RepoView {
     // ------------------------------------------------------------------
     // Loading / refreshing
     // ------------------------------------------------------------------
-
     // Only Changes renders line counts. Each snapshot invalidates any
     // outstanding counts, even if the same paths are still modified.
     fn load_change_stats(&mut self, cx: &mut Context<Self>) {
@@ -1832,6 +1840,14 @@ impl RepoView {
             MenuAction::JjRebaseCurrentHere(onto) => {
                 self.jj_rebase(crate::vcs::JjRebaseMode::Branch, "@".to_string(), onto, cx);
             }
+            MenuAction::JjSquashIntoParent(rev) => {
+                self.jj_squash_into(rev, None, Vec::new(), cx);
+            }
+            MenuAction::JjSquashInto(rev) => self.prompt_squash_into(rev, cx),
+            MenuAction::JjChooseFiles(rev) => self.request_choose_files(rev, cx),
+            MenuAction::JjAbsorb(rev) => {
+                self.run_op("Absorb", Op::Jj(JjOp::Absorb(rev)), false, cx);
+            }
         }
         cx.notify();
     }
@@ -2106,7 +2122,6 @@ impl RepoView {
     // ------------------------------------------------------------------
     // Git / jj actions
     // ------------------------------------------------------------------
-
     pub fn stage_all(&mut self, cx: &mut Context<Self>) {
         if self.repo.kind == VcsKind::Git {
             self.run_op("Stage all", Op::Git(GitOp::StageAll), false, cx);
@@ -2587,11 +2602,9 @@ impl RepoView {
     // ------------------------------------------------------------------
     // Dialogs
     // ------------------------------------------------------------------
-
     // ------------------------------------------------------------------
     // Extended operations (SourceGit parity)
     // ------------------------------------------------------------------
-
     pub fn create_branch_at(&mut self, name: String, rev: String, cx: &mut Context<Self>) {
         let op = match self.repo.kind {
             VcsKind::Git => Op::Shared(SharedOp::BranchAt { name, rev }),
@@ -2982,6 +2995,102 @@ impl RepoView {
             }
         }
         divergent
+    }
+
+    /// Returns false (with a toast) when nothing was started.
+    pub fn jj_squash_into(
+        &mut self,
+        from: String,
+        into: Option<String>,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let into = into.map(|i| i.trim().to_string());
+        if into.as_deref() == Some("") {
+            self.emit_toast("Enter which change to squash into".to_string(), true, cx);
+            return false;
+        }
+        if self.busy(cx) {
+            return false;
+        }
+        self.run_op(
+            "Squash",
+            Op::Jj(JjOp::SquashInto { from, into, paths }),
+            false,
+            cx,
+        );
+        true
+    }
+
+    pub fn jj_split(
+        &mut self,
+        rev: String,
+        message: String,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            self.emit_toast("Tick the files to split off".to_string(), true, cx);
+            return false;
+        }
+        if message.trim().is_empty() {
+            self.emit_toast("Describe the part you split off".to_string(), true, cx);
+            return false;
+        }
+        if self.busy(cx) {
+            return false;
+        }
+        self.run_op(
+            "Split",
+            Op::Jj(JjOp::Split {
+                rev,
+                message,
+                paths,
+            }),
+            false,
+            cx,
+        );
+        true
+    }
+
+    fn prompt_squash_into(&mut self, rev: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| Editor::new("bookmark, change id or revset", false, cx));
+        let short: String = rev.chars().take(8).collect();
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Squash into".to_string(),
+            description: format!(
+                "Move all of {short}'s changes into (a bookmark, change id or revset); the descriptions are combined:"
+            ),
+            confirm_label: "Squash".to_string(),
+            input,
+            kind: PromptKind::SquashInto { tab, rev },
+        }));
+    }
+
+    /// Load the files a change modifies, then open the dialog to split
+    /// some off or squash them into the parent.
+    fn request_choose_files(&mut self, rev: String, cx: &mut Context<Self>) {
+        let repo = self.repo.clone();
+        let query = rev.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_spawn(async move { vcs::jj::changed_paths(&repo, &query) })
+                .await;
+            this.update(cx, |this, cx| match files {
+                Ok(files) if files.is_empty() => {
+                    this.emit_toast("That change has no file changes".to_string(), true, cx)
+                }
+                Ok(files) => cx.emit(RepoEvent::ChooseFiles {
+                    tab: cx.entity(),
+                    rev,
+                    files,
+                }),
+                Err(err) => this.emit_toast(err, true, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// jj: how to name the working copy and its (first) parent in a

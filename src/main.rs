@@ -1,39 +1,59 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod add_remote;
+
 mod app;
+
 mod app_render;
+
 mod askpass;
+
 mod avatar;
+
 mod commit_panel;
+
 mod context_menu;
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod desktop_entry;
+
 mod diff;
+
 mod file_tree;
+
 mod markdown;
+
 mod repo_panels;
+
 mod repo_render;
+
 mod repo_sections;
+
 mod repo_settings;
+
 mod repo_view;
+
 mod script;
+
 mod session;
+
 mod settings;
+
 mod sidebar;
+
 mod sidebar_tree;
+
 mod split_view;
+
 mod theme;
+
 mod ui;
+
 mod vcs;
+
 mod version;
+
 mod watcher;
-
-use std::borrow::Cow;
-use std::path::PathBuf;
-
-use gpui::{App, AppContext, Bounds, KeyBinding, QuitMode, WindowBounds, WindowOptions, px, size};
-use gpui_platform::application;
 
 use crate::app::{
     CloseTab, CommitChanges, DismissOverlay, KatanaApp, NewTab, NextCommit, NextTab, Palette,
@@ -45,6 +65,10 @@ use crate::ui::{
     Backspace, Copy, Cut, Delete, Down, End, Enter, Home, Left, Paste, Right, SelectAll,
     SelectDown, SelectLeft, SelectRight, SelectUp, Up,
 };
+use gpui::{App, AppContext, Bounds, KeyBinding, QuitMode, WindowBounds, WindowOptions, px, size};
+use gpui_platform::application;
+use std::borrow::Cow;
+use std::path::PathBuf;
 
 fn main() {
     // Started by git or ssh to ask for a credential (see askpass.rs).
@@ -126,7 +150,8 @@ fn main() {
              abort-op, skip-op, duplicate, new-child, stash-push, stash-apply, stash-pop, stash-drop,\n\
              stash-clear, fetch, pull, push, blame, file-history (async; follow with wait),\n\
              command-log, palette-open, palette-query, palette-select, palette-run, dialog-submit,\n\
-             op-restore, op-revert, dialog-confirm, dialog-cancel, dialog-remember, wait, state, quit.",
+             op-restore, op-revert, files-toggle, files-split, files-squash,
+             dialog-confirm, dialog-cancel, dialog-remember, wait, state, quit.",
             version::long()
         );
         return;
@@ -240,6 +265,7 @@ fn register_fonts(cx: &mut App) {
 
 #[cfg(target_os = "macos")]
 const MOD: &str = "cmd";
+
 #[cfg(not(target_os = "macos"))]
 const MOD: &str = "ctrl";
 
