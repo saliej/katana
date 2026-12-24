@@ -369,6 +369,7 @@ impl KatanaApp {
             Overlay::Describe(dialog) => self.render_describe_overlay(dialog, window, cx),
             Overlay::Files(dialog) => self.render_files_overlay(dialog, window, cx),
             Overlay::Push(dialog) => self.render_push_overlay(dialog, window, cx),
+            Overlay::Pull(dialog) => self.render_pull_overlay(dialog, cx),
             Overlay::InteractiveRebase(dialog) => self.render_rebase_overlay(dialog, window, cx),
             Overlay::Blame(dialog) => {
                 let dialog = crate::app::BlameDialog {
@@ -1339,6 +1340,325 @@ impl KatanaApp {
                         )
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_push(cx)),
+                        ),
+                    ),
+            );
+        modal_backdrop(panel.into_any_element())
+    }
+
+    fn render_pull_overlay(
+        &mut self,
+        dialog: crate::app::PullDialog,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::app::{PullMenu, PullOption};
+        const LABEL_W: f32 = 64.;
+        const FIELD_W: f32 = 404.;
+        let label = |text: &'static str| {
+            div()
+                .w(px(LABEL_W))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .text_size(px(12.5))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(text)
+        };
+        let row = |name: &'static str, content: AnyElement| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(label(name))
+                .child(content)
+        };
+        // A field that opens a list of choices below it.
+        let dropdown = |id: &'static str,
+                        icon: ui::Icon,
+                        value: String,
+                        placeholder: &'static str,
+                        menu: PullMenu,
+                        choices: Vec<String>,
+                        cx: &mut Context<Self>| {
+            let open = dialog.menu == Some(menu);
+            let empty = value.is_empty();
+            let field = div()
+                .id(id)
+                .w(px(FIELD_W))
+                .h(px(30.))
+                .px(px(10.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(6.))
+                .bg(rgb(theme::BG_INPUT))
+                .border_1()
+                .border_color(rgb(if open {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER_STRONG
+                }))
+                .cursor_pointer()
+                .child(ui::icon(icon, px(14.), theme::TEXT_MUTED))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(12.5))
+                        .text_color(rgb(if empty { theme::TEXT_DIM } else { theme::TEXT }))
+                        .child(if empty {
+                            placeholder.to_string()
+                        } else {
+                            value.clone()
+                        }),
+                )
+                .child(ui::disclosure(true, true))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    // Not the dialog's click-away handler too.
+                    cx.stop_propagation();
+                    this.toggle_pull_menu(Some(menu), cx)
+                }));
+            let list = open.then(|| {
+                let mut list = div()
+                    .id(("pull-menu", menu as usize))
+                    .occlude()
+                    .w(px(FIELD_W))
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .py(px(4.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(6.))
+                    .bg(rgb(theme::BG_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_STRONG))
+                    .shadow_lg();
+                if choices.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .text_size(px(12.5))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("No remote branches; Fetch first"),
+                    );
+                }
+                for (ix, choice) in choices.into_iter().enumerate() {
+                    let selected = choice == value;
+                    let pick = choice.clone();
+                    list = list.child(
+                        div()
+                            .id((id, ix))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .when(selected, |el| el.bg(rgb(theme::BG_SELECTED)))
+                            .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                            .child(
+                                div()
+                                    .w(px(13.))
+                                    .flex_none()
+                                    .when(selected, |el| el.child(ui::check_mark(theme::ACCENT))),
+                            )
+                            .child(choice)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                match menu {
+                                    PullMenu::Remote => this.select_pull_remote(&pick, cx),
+                                    PullMenu::Branch => this.select_pull_branch(&pick, cx),
+                                };
+                            })),
+                    );
+                }
+                // Anchored at the wrapper's top-left: open just below the field.
+                deferred(anchored().offset(point(px(0.), px(34.))).child(list)).with_priority(20)
+            });
+            div()
+                .flex()
+                .flex_col()
+                .child(field)
+                .when_some(list, |el, list| el.child(list))
+                .into_any_element()
+        };
+        let check = |id: &'static str,
+                     text: &'static str,
+                     on: bool,
+                     option: PullOption,
+                     cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .ml(px(LABEL_W + 10.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .size(px(14.))
+                        .flex_none()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(rgb(if on {
+                            theme::ACCENT
+                        } else {
+                            theme::BORDER_STRONG
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(on, |el| el.child(ui::check_mark(theme::ACCENT))),
+                )
+                .child(div().text_size(px(12.5)).child(text))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.toggle_pull_option(option, cx)
+                }))
+        };
+
+        let subtitle = if dialog.rebase {
+            "Pull a remote branch and rebase your local branch onto it"
+        } else {
+            "Pull a remote branch and merge it into your local branch"
+        };
+        let remote_field = dropdown(
+            "pull-remote",
+            ui::Icon::Remote,
+            dialog.remote.clone(),
+            "Choose a remote",
+            PullMenu::Remote,
+            dialog.remotes.clone(),
+            cx,
+        );
+        let branch_choices: Vec<String> = dialog
+            .remote_branches()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let branch_field = dropdown(
+            "pull-branch",
+            ui::Icon::Branch,
+            dialog.branch.clone(),
+            "No remote branches; Fetch first",
+            PullMenu::Branch,
+            branch_choices,
+            cx,
+        );
+        let into = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .child(ui::icon(ui::Icon::Branch, px(14.), theme::TEXT_MUTED))
+            .child(div().text_size(px(12.5)).child(dialog.into.clone()))
+            .into_any_element();
+        let can_pull = !dialog.branch.is_empty();
+        let dialog_focus = self.dialog_focus.clone();
+        let panel = div()
+            .id("pull-modal")
+            .key_context("Modal")
+            .track_focus(&dialog_focus)
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(18.))
+            .rounded(px(12.))
+            .bg(rgb(theme::BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_STRONG))
+            .shadow_lg()
+            // A click elsewhere in the dialog closes an open list.
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, _window, cx| this.toggle_pull_menu(None, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .size(px(44.))
+                            .flex_none()
+                            .rounded(px(10.))
+                            .bg(rgb(theme::ACCENT_SOFT))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::icon(ui::Icon::Pull, px(24.), theme::ACCENT_BRIGHT)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("Pull"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(row("Remote:", remote_field))
+            .child(row("Branch:", branch_field))
+            .child(row("Into:", into))
+            .child(check(
+                "pull-rebase",
+                "Rebase instead of merge",
+                dialog.rebase,
+                PullOption::Rebase,
+                cx,
+            ))
+            .child(check(
+                "pull-autostash",
+                "Stash and reapply local changes",
+                dialog.autostash,
+                PullOption::Autostash,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        ui::pill_button("pull-cancel", "Cancel", false, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.overlay = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::icon_pill_button(
+                            "pull-submit",
+                            ui::Icon::Pull,
+                            "Pull",
+                            true,
+                            !can_pull,
+                        )
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_pull(cx)),
                         ),
                     ),
             );

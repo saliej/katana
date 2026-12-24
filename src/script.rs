@@ -509,6 +509,56 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
             app.toggle_push_option(option, cx);
             ok(json!(rest))
         }
+        "pull-dialog" => {
+            // Open the Pull... dialog; `pull-remote <name>`,
+            // `pull-branch <remote/branch>` and `pull-option <rebase|stash>`
+            // change it, `dialog-submit` pulls.
+            let Some(view) = active else {
+                return err("no active repository");
+            };
+            view.update(cx, |v, cx| v.open_pull_dialog(cx));
+            ok(json!("pull-dialog"))
+        }
+        "pull-option" => {
+            let option = match rest.trim() {
+                "rebase" => crate::app::PullOption::Rebase,
+                "stash" => crate::app::PullOption::Autostash,
+                _ => return err("usage: pull-option <rebase|stash>"),
+            };
+            app.toggle_pull_option(option, cx);
+            ok(json!(rest))
+        }
+        "pull-menu" => {
+            let menu = match rest.trim() {
+                "remote" => Some(crate::app::PullMenu::Remote),
+                "branch" => Some(crate::app::PullMenu::Branch),
+                "close" => None,
+                _ => return err("usage: pull-menu <remote|branch|close>"),
+            };
+            if !matches!(app.overlay, Some(Overlay::Pull(_))) {
+                return err("the Pull dialog is not open");
+            }
+            app.toggle_pull_menu(menu, cx);
+            ok(json!(rest))
+        }
+        "pull-remote" => {
+            if !matches!(app.overlay, Some(Overlay::Pull(_))) {
+                return err("the Pull dialog is not open");
+            }
+            if !app.select_pull_remote(rest.trim(), cx) {
+                return err(format!("no remote `{}`", rest.trim()));
+            }
+            ok(json!(rest))
+        }
+        "pull-branch" => {
+            if !matches!(app.overlay, Some(Overlay::Pull(_))) {
+                return err("the Pull dialog is not open");
+            }
+            if !app.select_pull_branch(rest.trim(), cx) {
+                return err(format!("the chosen remote has no branch `{}`", rest.trim()));
+            }
+            ok(json!(rest))
+        }
         "search" | "search-clear" => {
             // `search [text]`: search the whole history (Enter in the filter
             // box); `search-clear` ends it.
@@ -1533,6 +1583,7 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                     }
                     app.submit_push(cx);
                 }
+                Some(Overlay::Pull(_)) => app.submit_pull(cx),
                 Some(Overlay::OpenRepo(dialog)) => {
                     if !rest.is_empty() {
                         let text = unescape(rest);
@@ -2048,6 +2099,20 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
             "force": dialog.force,
             "tags": dialog.tags,
             "set_upstream": dialog.set_upstream,
+        }),
+        Some(Overlay::Pull(dialog)) => json!({
+            "type": "pull",
+            "into": dialog.into,
+            "remote": dialog.remote,
+            "branch": dialog.branch,
+            "branches": dialog.remote_branches(),
+            "rebase": dialog.rebase,
+            "autostash": dialog.autostash,
+            "menu": match dialog.menu {
+                Some(crate::app::PullMenu::Remote) => "remote",
+                Some(crate::app::PullMenu::Branch) => "branch",
+                None => "none",
+            },
         }),
         Some(Overlay::InteractiveRebase(dialog)) => json!({
             "type": "interactive_rebase",

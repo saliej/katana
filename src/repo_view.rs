@@ -515,6 +515,18 @@ pub enum RepoEvent {
         /// (target, its remote-tracking commit) when the dialog opened.
         lease: Option<(String, String)>,
     },
+    /// Open the Pull... dialog.
+    PullOptions {
+        tab: Entity<RepoView>,
+        /// The checked-out branch the pull goes into.
+        into: String,
+        remotes: Vec<String>,
+        /// Remote-tracking branches, as `remote/branch`.
+        branches: Vec<String>,
+        upstream: Option<String>,
+        /// What a plain pull does here (`pull.rebase`).
+        rebase: bool,
+    },
     /// Open the dialog choosing files of a jj change to split or squash.
     ChooseFiles {
         tab: Entity<RepoView>,
@@ -4167,6 +4179,106 @@ impl RepoView {
             .ok();
         })
         .detach();
+    }
+
+    /// Open the Pull... dialog for the current branch, its rebase switch
+    /// starting from what a plain pull does here.
+    pub fn open_pull_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.repo.kind != VcsKind::Git {
+            return;
+        }
+        let Some(into) = self
+            .snapshot
+            .branches
+            .iter()
+            .find(|b| b.is_current && !b.is_remote)
+            .map(|b| b.name.clone())
+        else {
+            self.emit_toast("Check out a branch to pull into".to_string(), true, cx);
+            return;
+        };
+        if self.snapshot.remotes.is_empty() {
+            self.emit_toast(
+                "Add a remote first (Remotes > Add Remote...)".to_string(),
+                true,
+                cx,
+            );
+            return;
+        }
+        let remotes: Vec<String> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let branches: Vec<String> = self
+            .snapshot
+            .branches
+            .iter()
+            .filter(|b| b.is_remote)
+            .map(|b| b.name.clone())
+            .collect();
+        let upstream = self.snapshot.upstream.clone();
+        let repo = self.repo.clone();
+        self.pending_lookups += 1;
+        cx.spawn(async move |this, cx| {
+            let rebase = cx
+                .background_spawn(async move { vcs::git::pull_rebases(&repo) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.pending_lookups -= 1;
+                cx.emit(RepoEvent::PullOptions {
+                    tab: cx.entity(),
+                    into,
+                    remotes,
+                    branches,
+                    upstream,
+                    rebase,
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pull `branch` (`remote/name`) from `remote` into the current branch;
+    /// false (with a toast) when nothing started.
+    pub fn pull_with_options(
+        &mut self,
+        remote: &str,
+        branch: &str,
+        rebase: bool,
+        autostash: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(remote_branch) = branch
+            .strip_prefix(remote)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|rest| !rest.is_empty())
+        else {
+            self.emit_toast(format!("Choose a branch of {remote} to pull"), true, cx);
+            return false;
+        };
+        if self.busy(cx) {
+            return false;
+        }
+        let label = if rebase {
+            "Pull (rebase)"
+        } else {
+            "Pull (merge)"
+        };
+        self.run_op(
+            label,
+            Op::Git(GitOp::PullFrom {
+                remote: remote.to_string(),
+                remote_branch: remote_branch.to_string(),
+                rebase,
+                autostash,
+            }),
+            false,
+            cx,
+        );
+        true
     }
 
     /// Push with options; false (with a toast) when nothing started.

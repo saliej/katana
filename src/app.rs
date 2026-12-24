@@ -87,6 +87,131 @@ pub enum PushOption {
     SetUpstream,
 }
 
+/// Pull with options: which remote branch, merge or rebase, autostash.
+#[derive(Clone)]
+pub struct PullDialog {
+    pub tab: Entity<RepoView>,
+    /// The checked-out branch the pull goes into.
+    pub into: String,
+    pub remotes: Vec<String>,
+    /// Every remote-tracking branch, as `remote/branch`.
+    pub branches: Vec<String>,
+    pub upstream: Option<String>,
+    pub remote: String,
+    /// The chosen remote-tracking branch (`remote/branch`); empty when the
+    /// remote has none.
+    pub branch: String,
+    pub rebase: bool,
+    pub autostash: bool,
+    /// The open drop-down list, if any.
+    pub menu: Option<PullMenu>,
+}
+
+/// The Pull dialog's drop-down lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullMenu {
+    Remote,
+    Branch,
+}
+
+/// The Pull dialog's switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullOption {
+    Rebase,
+    Autostash,
+}
+
+impl PullDialog {
+    /// Starts from the upstream's remote and branch, else `origin` (or the
+    /// first remote) and its branch of the same name.
+    pub fn new(
+        tab: Entity<RepoView>,
+        into: String,
+        remotes: Vec<String>,
+        branches: Vec<String>,
+        upstream: Option<String>,
+        rebase: bool,
+    ) -> Self {
+        let remote = default_pull_remote(&remotes, upstream.as_deref());
+        let mut dialog = Self {
+            tab,
+            into,
+            remotes,
+            branches,
+            upstream,
+            remote: String::new(),
+            branch: String::new(),
+            rebase,
+            autostash: false,
+            menu: None,
+        };
+        dialog.select_remote(&remote);
+        dialog
+    }
+
+    /// The remote-tracking branches of the chosen remote.
+    pub fn remote_branches(&self) -> Vec<&str> {
+        branches_of(&self.remote, &self.branches, &self.remotes)
+    }
+
+    /// Choose a remote and the branch it most likely means.
+    pub fn select_remote(&mut self, remote: &str) {
+        self.remote = remote.to_string();
+        let branches = self.remote_branches();
+        self.branch = default_pull_branch(&branches, remote, &self.into, self.upstream.as_deref());
+        self.menu = None;
+    }
+}
+
+/// The upstream's remote, else `origin`, else the first remote.
+fn default_pull_remote(remotes: &[String], upstream: Option<&str>) -> String {
+    upstream
+        .and_then(|u| remote_of(u, remotes))
+        .or_else(|| remotes.iter().find(|r| *r == "origin").cloned())
+        .or_else(|| remotes.first().cloned())
+        .unwrap_or_default()
+}
+
+/// `remote`'s branches among `branches` (all remote-tracking branches).
+fn branches_of<'a>(remote: &str, branches: &'a [String], remotes: &[String]) -> Vec<&'a str> {
+    branches
+        .iter()
+        .filter(|b| remote_of(b, remotes).as_deref() == Some(remote))
+        .map(String::as_str)
+        .collect()
+}
+
+/// The upstream if it is one of `branches`, else the branch named like
+/// `into`, else the first; empty when `remote` has no branches.
+fn default_pull_branch(
+    branches: &[&str],
+    remote: &str,
+    into: &str,
+    upstream: Option<&str>,
+) -> String {
+    let same_name = format!("{remote}/{into}");
+    upstream
+        .filter(|u| branches.contains(u))
+        .or_else(|| branches.iter().copied().find(|b| *b == same_name))
+        .or_else(|| branches.first().copied())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The remote a remote-tracking branch belongs to (the longest matching
+/// name: remote names may contain '/').
+fn remote_of(branch: &str, remotes: &[String]) -> Option<String> {
+    remotes
+        .iter()
+        .filter(|r| {
+            branch.len() > r.len() + 1
+                && branch.starts_with(r.as_str())
+                && branch[r.len()..].starts_with('/')
+        })
+        .max_by_key(|r| r.len())
+        .cloned()
+}
+
 /// Choosing files of a jj change to split off or squash into the parent.
 #[derive(Clone)]
 pub struct FilesDialog {
@@ -194,6 +319,7 @@ pub enum Overlay {
     AddRemote(AddRemoteDialog),
     InteractiveRebase(RebaseDialog),
     Push(PushDialog),
+    Pull(PullDialog),
     Files(FilesDialog),
     Describe(DescribeDialog),
     Blame(BlameDialog),
@@ -262,6 +388,7 @@ pub enum CmdId {
     GoStashes,
     AddRemote,
     PushOptions,
+    PullOptions,
     CherryPick,
     Revert,
     ResetSoft,
@@ -915,6 +1042,26 @@ impl KatanaApp {
                     tags: false,
                     set_upstream: *set_upstream,
                 }));
+                cx.notify();
+            }
+            RepoEvent::PullOptions {
+                tab,
+                into,
+                remotes,
+                branches,
+                upstream,
+                rebase,
+            } => {
+                app.invalidate_overlay_request();
+                app.pending_focus = Some(app.dialog_focus.clone());
+                app.overlay = Some(Overlay::Pull(PullDialog::new(
+                    tab.clone(),
+                    into.clone(),
+                    remotes.clone(),
+                    branches.clone(),
+                    upstream.clone(),
+                    *rebase,
+                )));
                 cx.notify();
             }
             RepoEvent::InteractiveRebase { tab, plan, preset } => {
@@ -1678,6 +1825,81 @@ impl KatanaApp {
         cx.notify();
     }
 
+    pub(crate) fn toggle_pull_option(&mut self, option: PullOption, cx: &mut Context<Self>) {
+        if let Some(Overlay::Pull(dialog)) = &mut self.overlay {
+            let flag = match option {
+                PullOption::Rebase => &mut dialog.rebase,
+                PullOption::Autostash => &mut dialog.autostash,
+            };
+            *flag = !*flag;
+            dialog.menu = None;
+            cx.notify();
+        }
+    }
+
+    /// Open a drop-down list of the Pull dialog, or close it (None, or the
+    /// one already open).
+    pub(crate) fn toggle_pull_menu(&mut self, menu: Option<PullMenu>, cx: &mut Context<Self>) {
+        if let Some(Overlay::Pull(dialog)) = &mut self.overlay {
+            dialog.menu = if dialog.menu == menu { None } else { menu };
+            cx.notify();
+        }
+    }
+
+    /// Choose the Pull dialog's remote; false if there is no such remote.
+    pub(crate) fn select_pull_remote(&mut self, remote: &str, cx: &mut Context<Self>) -> bool {
+        let Some(Overlay::Pull(dialog)) = &mut self.overlay else {
+            return false;
+        };
+        if !dialog.remotes.iter().any(|r| r == remote) {
+            return false;
+        }
+        dialog.select_remote(remote);
+        cx.notify();
+        true
+    }
+
+    /// Choose the Pull dialog's branch (`remote/branch`, of the chosen
+    /// remote); false if the remote has no such branch.
+    pub(crate) fn select_pull_branch(&mut self, branch: &str, cx: &mut Context<Self>) -> bool {
+        let Some(Overlay::Pull(dialog)) = &mut self.overlay else {
+            return false;
+        };
+        if !dialog.remote_branches().contains(&branch) {
+            return false;
+        }
+        dialog.branch = branch.to_string();
+        dialog.menu = None;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn submit_pull(&mut self, cx: &mut Context<Self>) {
+        let Some(Overlay::Pull(dialog)) = self.overlay.take() else {
+            return;
+        };
+        let started = dialog.tab.update(cx, |view, cx| {
+            view.pull_with_options(
+                &dialog.remote,
+                &dialog.branch,
+                dialog.rebase,
+                dialog.autostash,
+                cx,
+            )
+        });
+        if started {
+            if let Some(view) = self.active_view() {
+                self.pending_focus = Some(view.read(cx).focus_handle());
+            }
+        } else {
+            self.overlay = Some(Overlay::Pull(PullDialog {
+                menu: None,
+                ..dialog
+            }));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn toggle_file_choice(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(Overlay::Files(dialog)) = &mut self.overlay
             && let Some(checked) = dialog.checked.get_mut(index)
@@ -2325,6 +2547,14 @@ impl KatanaApp {
                 context: None,
             },
             PaletteItem {
+                id: CmdId::PullOptions,
+                label: "Pull...".into(),
+                detail: "Pull a chosen remote branch: merge or rebase, stash local changes".into(),
+                shortcut: "",
+                enabled: has_tab && !is_jj,
+                context: None,
+            },
+            PaletteItem {
                 id: CmdId::PushOptions,
                 label: "Push...".into(),
                 detail: "Push to a chosen branch, force with lease, include tags".into(),
@@ -2902,6 +3132,11 @@ impl KatanaApp {
                     view.update(cx, |view, cx| view.open_push_dialog(cx));
                 }
             }
+            CmdId::PullOptions => {
+                if let Some(view) = active {
+                    view.update(cx, |view, cx| view.open_pull_dialog(cx));
+                }
+            }
             CmdId::AddRemote => {
                 if let Some(view) = active {
                     view.update(cx, |view, cx| view.prompt_add_remote(cx));
@@ -3114,6 +3349,12 @@ impl KatanaApp {
     ) {
         if !self.credentials.is_empty() {
             self.answer_credential(false, cx);
+        } else if let Some(Overlay::Pull(dialog)) = &mut self.overlay
+            && dialog.menu.is_some()
+        {
+            // Escape closes an open drop-down list first.
+            dialog.menu = None;
+            cx.notify();
         } else if self.overlay.is_some() {
             self.overlay = None;
             self.invalidate_overlay_request();
@@ -3156,6 +3397,7 @@ impl KatanaApp {
             Some(Overlay::Describe(_)) => {}
             Some(Overlay::Files(_)) => self.submit_files(true, cx),
             Some(Overlay::Push(_)) => self.submit_push(cx),
+            Some(Overlay::Pull(_)) => self.submit_pull(cx),
             // Enter types a new line in a message; the button starts it.
             Some(Overlay::InteractiveRebase(_)) => {}
             Some(Overlay::Help)
@@ -3232,6 +3474,7 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
         Overlay::Describe(dialog) => &dialog.tab == view,
         Overlay::Files(dialog) => &dialog.tab == view,
         Overlay::Push(dialog) => &dialog.tab == view,
+        Overlay::Pull(dialog) => &dialog.tab == view,
         Overlay::InteractiveRebase(dialog) => &dialog.tab == view,
         Overlay::Confirm(dialog) => match &dialog.kind {
             ConfirmKind::DiscardFile { tab, .. }
@@ -3365,7 +3608,7 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod breadcrumb_tests {
     // Not `super::*`: that brings in gpui's `test` macro, shadowing `#[test]`.
-    use super::breadcrumbs;
+    use super::{branches_of, breadcrumbs, default_pull_branch, default_pull_remote, remote_of};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -3384,5 +3627,51 @@ mod breadcrumb_tests {
         let crumbs = breadcrumbs(Path::new(r"C:\src\katana"));
         let labels: Vec<&str> = crumbs.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(labels, [r"C:\", "src", "katana"]);
+    }
+
+    #[test]
+    fn pull_dialog_defaults_follow_upstream_then_same_name() {
+        let remotes = vec!["origin".to_string(), "team/fork".to_string()];
+        let branches: Vec<String> = [
+            "origin/main",
+            "origin/feature",
+            "team/fork/feature",
+            "team/fork/other",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        // Remote names may contain '/': the longest match wins.
+        assert_eq!(
+            remote_of("team/fork/feature", &remotes).as_deref(),
+            Some("team/fork")
+        );
+        assert_eq!(remote_of("origin", &remotes), None);
+        assert_eq!(
+            branches_of("origin", &branches, &remotes),
+            ["origin/main", "origin/feature"]
+        );
+        assert_eq!(
+            default_pull_remote(&remotes, Some("team/fork/other")),
+            "team/fork"
+        );
+        assert_eq!(default_pull_remote(&remotes, None), "origin");
+        assert_eq!(default_pull_remote(&[], None), "");
+
+        let fork = branches_of("team/fork", &branches, &remotes);
+        // The upstream, then the branch named like the local one, then the first.
+        assert_eq!(
+            default_pull_branch(&fork, "team/fork", "feature", Some("team/fork/other")),
+            "team/fork/other"
+        );
+        assert_eq!(
+            default_pull_branch(&fork, "team/fork", "feature", Some("origin/feature")),
+            "team/fork/feature"
+        );
+        assert_eq!(
+            default_pull_branch(&fork, "team/fork", "nope", None),
+            "team/fork/feature"
+        );
+        assert_eq!(default_pull_branch(&[], "origin", "main", None), "");
     }
 }

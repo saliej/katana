@@ -2471,6 +2471,147 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
 }
 
 #[test]
+fn scripted_ui_git_pull_dialog_chooses_branch_rebase_and_stash() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    // notes.txt has an uncommitted change: a rebasing pull needs a stash.
+    let repo = make_git_repo("git-pull-dialog");
+    let bare = temp_dir("git-pull-dialog-remote");
+    run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    let url = bare.path().display().to_string();
+    run_git(&repo, &["remote", "add", "origin", &url]);
+    run_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let other = temp_dir("git-pull-dialog-other");
+    run_git(other.path(), &["clone", "-q", &url, "o"]);
+    let other_repo = other.path().join("o");
+    let commit = |message: &str| {
+        run_git(
+            &other_repo,
+            &[
+                "-c",
+                "user.name=O",
+                "-c",
+                "user.email=o@x",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        );
+    };
+    commit("Upstream work");
+    run_git(&other_repo, &["push", "-q", "origin", "main"]);
+    run_git(&other_repo, &["switch", "-q", "-c", "topic"]);
+    commit("Topic work");
+    run_git(&other_repo, &["push", "-q", "origin", "topic"]);
+    let rev = |dir: &Path, rev: &str| {
+        let out = git_cmd(dir, &["rev-parse", rev]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let mut child = katana_cmd()
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    // `must`: assert success and return the result; else the response.
+    let mut call = |command: &str, must: bool| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        if !must {
+            return response;
+        }
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    call("wait", true);
+    call("fetch", true);
+    call("wait", true);
+    let before = rev(repo.path(), "HEAD");
+    let open_dialog = |call: &mut dyn FnMut(&str, bool) -> Value| {
+        call("pull-dialog", true);
+        // Opens after reading pull.rebase.
+        let started = Instant::now();
+        loop {
+            let overlay = call("state", true)["overlay"].clone();
+            if overlay["type"] != "none" || started.elapsed() > Duration::from_secs(5) {
+                break overlay;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let overlay = open_dialog(&mut call);
+    assert_eq!(overlay["type"], "pull", "{overlay}");
+    assert_eq!(overlay["into"], "main");
+    assert_eq!(overlay["remote"], "origin");
+    // The upstream is chosen first.
+    assert_eq!(overlay["branch"], "origin/main");
+    assert_eq!(overlay["rebase"], false);
+    assert_eq!(overlay["autostash"], false);
+    assert!(
+        overlay["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "origin/topic"),
+        "{overlay}"
+    );
+    assert_eq!(call("pull-remote nope", false)["ok"], false);
+    assert_eq!(call("pull-branch origin/nope", false)["ok"], false);
+
+    // Without stashing, git refuses to rebase over local changes.
+    call("pull-option rebase", true);
+    call("dialog-submit", true);
+    call("wait", true);
+    assert_eq!(rev(repo.path(), "HEAD"), before);
+    let state = call("state", true);
+    assert!(
+        state["toasts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["error"] == true),
+        "{}",
+        state["toasts"]
+    );
+
+    // Pull another branch, rebasing, with the change stashed around it.
+    let overlay = open_dialog(&mut call);
+    assert_eq!(overlay["type"], "pull", "{overlay}");
+    call("pull-branch origin/topic", true);
+    call("pull-option rebase", true);
+    call("pull-option stash", true);
+    let overlay = call("state", true)["overlay"].clone();
+    assert_eq!(overlay["branch"], "origin/topic");
+    assert_eq!(overlay["rebase"], true);
+    assert_eq!(overlay["autostash"], true);
+    call("dialog-submit", true);
+    call("wait", true);
+    assert_eq!(
+        rev(repo.path(), "HEAD"),
+        rev(&other_repo, "topic"),
+        "{}",
+        call("state", true)["toasts"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "line one\nline two\nline three\n"
+    );
+    call("quit", true);
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}
+
+#[test]
 fn scripted_ui_git_push_options_force_and_tags() {
     if !display_available() {
         eprintln!("skipping UI script test: no display server available");

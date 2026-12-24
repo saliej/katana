@@ -207,6 +207,12 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   a bookmark **Move to Working Copy** / **Move to Parent of Working Copy**
   (where `jj commit` leaves the work) and **Rename...**; remote bookmarks
   **Track** / **Untrack**. Moves use change ids, so they follow rewrites.
+- Git **Pull...** (next to Pull, or the palette): choose the remote and the
+  remote branch to pull (the upstream first, else the branch of the same
+  name) into the current branch, **Rebase instead of merge** (starts from
+  `pull.rebase`) and **Stash and reapply local changes** (`--autostash`). A
+  merge never stops for a message editor. The Pull button itself keeps its
+  quick behavior: fast-forward only, or rebase when `pull.rebase` is set.
 - Git **Push...** (next to Push, or the palette): push to another branch
   (`remote/branch`), **Force (with lease)**, **Include tags**
   (`--follow-tags`) and **Set as upstream**. When a push is rejected because
@@ -355,7 +361,7 @@ Supported commands:
 | History ops | `cherry-pick <rev>`, `revert <rev>`, `reset <rev> [soft\|mixed\|hard]`, `merge <rev>`, `rebase <rev>`, `continue-op`, `skip-op`, `abort-op` (`reset`/`rebase`/`abort-op` open a confirm dialog — follow with `dialog-confirm`) |
 | Stashes | `stash-push [msg]`, `stash-apply [i]`, `stash-pop <i>`, `stash-drop <i>`, `stash-clear` |
 | Inspection | `blame [path]`, `file-history [path]` (async — follow with `wait`), `command-log` |
-| Sync | `fetch`, `pull`, `push`, `refresh` |
+| Sync | `fetch`, `pull`, `push`, `refresh`, `pull-dialog`, `pull-remote <name>`, `pull-branch <remote/branch>`, `pull-option <rebase\|stash>`, `pull-menu <remote\|branch\|close>` (then `dialog-submit`) |
 | Palette | `palette-open`, `palette-query <text>`, `palette-select <i>`, `palette-run` |
 | Dialogs | `dialog-submit [text]`, `dialog-confirm`, `dialog-cancel` |
 | Instrumentation | `wait`, `state`, `quit` |

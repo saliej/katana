@@ -95,6 +95,40 @@ pub fn diverged_from_tracking(
     (!ancestor).then_some(oid)
 }
 
+/// Whether a plain `git pull` rebases here (`pull.rebase`; values such as
+/// `merges` or `interactive` rebase too).
+pub fn pull_rebases(repo: &Repo) -> bool {
+    config_flag(&repo.path, "pull.rebase").unwrap_or(false)
+}
+
+/// `git pull` of one remote branch. A merge never opens an editor: there is
+/// no terminal to type the message in.
+fn pull_args(
+    remote: &str,
+    remote_branch: &str,
+    rebase: bool,
+    autostash: bool,
+) -> Result<Vec<String>, String> {
+    validate_remote_name(remote)?;
+    validate_ref_name(remote_branch)?;
+    let mut args = vec!["pull".to_string()];
+    if rebase {
+        args.push("--rebase".to_string());
+    } else {
+        args.push("--no-rebase".to_string());
+        args.push("--no-edit".to_string());
+    }
+    let stash = if autostash {
+        "--autostash"
+    } else {
+        "--no-autostash"
+    };
+    args.push(stash.to_string());
+    args.push(remote.trim().to_string());
+    args.push(format!("refs/heads/{}", remote_branch.trim()));
+    Ok(args)
+}
+
 /// The remote-tracking commit of `remote`/`branch`, if there is one.
 pub fn tracking_commit(repo: &Repo, remote: &str, branch: &str) -> Option<String> {
     let tracking = format!("refs/remotes/{remote}/{branch}");
@@ -2138,6 +2172,16 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
                 git_combined(cwd, &["pull", "--ff-only"])
             }
         }
+        GitOp::PullFrom {
+            remote,
+            remote_branch,
+            rebase,
+            autostash,
+        } => combined_output(
+            cwd,
+            "git",
+            &pull_args(remote, remote_branch, *rebase, *autostash)?,
+        ),
         GitOp::Push => git_combined(cwd, &["push"]),
         GitOp::RenameBranch { old, new } => {
             validate_ref_name(old)?;

@@ -620,6 +620,15 @@ pub enum GitOp {
     StashClear,
     Fetch,
     Pull,
+    /// Pull `remote_branch` from `remote` into the current branch: rebase
+    /// onto it or merge it, optionally stashing local changes around it.
+    PullFrom {
+        remote: String,
+        remote_branch: String,
+        rebase: bool,
+        /// `--autostash`: stash local changes first, reapply them after.
+        autostash: bool,
+    },
     Push,
     /// Push `local` to `remote_branch` on `remote`, with options.
     PushTo {
@@ -2530,6 +2539,91 @@ mod tests {
             redact_credentials("https://example.com/repo.git"),
             "https://example.com/repo.git"
         );
+    }
+
+    #[test]
+    fn pull_from_rebases_or_merges_and_can_stash_local_changes() {
+        let dir = temp_dir("git-pull-from");
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = git_cmd(cwd, args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let bare = dir.join("remote.git");
+        git(&dir, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        let clone = |name: &str| {
+            git(&dir, &["clone", "-q", &bare.display().to_string(), name]);
+            let path = dir.join(name);
+            git(&path, &["config", "user.name", "Test"]);
+            git(&path, &["config", "user.email", "test@example.com"]);
+            path
+        };
+        let theirs = clone("theirs");
+        std::fs::write(theirs.join("a.txt"), "base\n").unwrap();
+        git(&theirs, &["add", "."]);
+        git(&theirs, &["commit", "-qm", "Base"]);
+        git(&theirs, &["push", "-q", "origin", "main"]);
+        let mine = clone("mine");
+        let repo = detect(&mine).unwrap();
+
+        // Both sides commit; mine also has an uncommitted change.
+        std::fs::write(theirs.join("theirs.txt"), "theirs\n").unwrap();
+        git(&theirs, &["add", "."]);
+        git(&theirs, &["commit", "-qm", "Theirs"]);
+        git(&theirs, &["push", "-q", "origin", "main"]);
+        std::fs::write(mine.join("mine.txt"), "mine\n").unwrap();
+        git(&mine, &["add", "."]);
+        git(&mine, &["commit", "-qm", "Mine"]);
+        std::fs::write(mine.join("a.txt"), "edited\n").unwrap();
+
+        let pull = |rebase, autostash| {
+            run_op(
+                &repo,
+                &Op::Git(GitOp::PullFrom {
+                    remote: "origin".into(),
+                    remote_branch: "main".into(),
+                    rebase,
+                    autostash,
+                }),
+            )
+        };
+        // Git refuses to rebase over uncommitted changes unless stashing.
+        assert!(pull(true, false).is_err());
+        pull(true, true).unwrap();
+        let theirs_tip = git(&theirs, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&mine, &["rev-parse", "HEAD^"]), theirs_tip);
+        assert_eq!(git(&mine, &["log", "-1", "--format=%s"]), "Mine");
+        assert_eq!(
+            std::fs::read_to_string(mine.join("a.txt")).unwrap().trim(),
+            "edited"
+        );
+
+        // A merge never waits for an editor.
+        git(&mine, &["checkout", "-q", "--", "a.txt"]);
+        std::fs::write(theirs.join("more.txt"), "more\n").unwrap();
+        git(&theirs, &["add", "."]);
+        git(&theirs, &["commit", "-qm", "More"]);
+        git(&theirs, &["push", "-q", "origin", "main"]);
+        pull(false, false).unwrap();
+        let parents = git(&mine, &["log", "-1", "--format=%P"]);
+        assert_eq!(parents.split(' ').count(), 2, "{parents}");
+        assert!(parents.contains(&git(&theirs, &["rev-parse", "HEAD"])));
+
+        // Names that git would read as options are refused.
+        let bad = run_op(
+            &repo,
+            &Op::Git(GitOp::PullFrom {
+                remote: "--upload-pack=x".into(),
+                remote_branch: "main".into(),
+                rebase: false,
+                autostash: false,
+            }),
+        );
+        assert!(bad.is_err());
     }
 
     #[test]

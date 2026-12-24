@@ -400,6 +400,14 @@ impl RepoView {
                         .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.jj_new(cx)))
                 }
             })
+            .when(kind == VcsKind::Git, |row| {
+                // Pull a chosen branch: merge or rebase, autostash.
+                row.child(
+                    ui::pill_button("tb-pull-options", "Pull...", false, busy).on_click(
+                        cx.listener(|this, _: &ClickEvent, _window, cx| this.open_pull_dialog(cx)),
+                    ),
+                )
+            })
             .child(
                 ui::icon_pill_button("tb-push", ui::Icon::Push, "Push", true, busy)
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.push(cx))),
