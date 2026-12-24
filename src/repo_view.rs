@@ -376,6 +376,11 @@ pub enum ConfirmKind {
     AbortOperation {
         tab: Entity<RepoView>,
     },
+    /// Retry a rejected push with a lease.
+    ForcePush {
+        tab: Entity<RepoView>,
+        offer: ForcePushOffer,
+    },
     DeleteRemoteBranch {
         tab: Entity<RepoView>,
         remote: String,
@@ -491,6 +496,15 @@ pub enum RepoEvent {
     Prompt(PromptDialog),
     /// Open the Add Remote dialog for this tab.
     AddRemote(Entity<RepoView>),
+    /// Open the Push... dialog.
+    PushOptions {
+        tab: Entity<RepoView>,
+        branch: String,
+        target: String,
+        set_upstream: bool,
+        /// (target, its remote-tracking commit) when the dialog opened.
+        lease: Option<(String, String)>,
+    },
     /// Open the dialog choosing files of a jj change to split or squash.
     ChooseFiles {
         tab: Entity<RepoView>,
@@ -591,6 +605,9 @@ pub struct RepoView {
     pub(crate) remote_tests: HashMap<String, crate::repo_settings::RemoteTest>,
     /// A background (automatic) fetch is running.
     pub(crate) background_fetch: bool,
+    /// Background lookups an action waits on before it starts (push
+    /// destination, lease, force offer); the script's `wait` counts them.
+    pub(crate) pending_lookups: usize,
     /// jj: the push remote is being resolved before a push.
     pub(crate) resolving_push: bool,
     /// The latest Describe request (an older load that finishes late is
@@ -690,6 +707,7 @@ impl RepoView {
             background_fetch: false,
             resolving_push: false,
             describe_request: 0,
+            pending_lookups: 0,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -1883,6 +1901,7 @@ impl RepoView {
             MenuAction::RequestDeleteRemoteBranch(name) => {
                 self.request_delete_remote_branch(name, cx)
             }
+            MenuAction::PushTags(tag) => self.push_tags(tag, cx),
         }
         cx.notify();
     }
@@ -2071,7 +2090,16 @@ impl RepoView {
         clear_message: bool,
         cx: &mut Context<Self>,
     ) {
-        self.run_op_then(label, op, clear_message, cx, |_, _, _| {});
+        // A push the remote may reject for being behind can be retried
+        // with a lease.
+        let force_retry = self.force_retry_target(&op);
+        self.run_op_then(label, op, clear_message, cx, move |this, failed, cx| {
+            if failed.is_some()
+                && let Some(target) = force_retry
+            {
+                this.consider_force_retry(target, cx);
+            }
+        });
     }
 
     /// [`Self::run_op`], then `then` with the operation's error (None on
@@ -3411,6 +3439,296 @@ impl RepoView {
         }
     }
 
+    /// What a push targets, for offering a forced retry when it fails.
+    fn force_retry_target(&self, op: &Op) -> Option<RetryTarget> {
+        match op {
+            Op::Git(GitOp::Push) => {
+                let local = self
+                    .snapshot
+                    .branches
+                    .iter()
+                    .find(|b| b.is_current && !b.is_remote)?
+                    .name
+                    .clone();
+                Some(RetryTarget::Plain(local))
+            }
+            Op::Git(GitOp::PushTo {
+                remote,
+                local,
+                remote_branch,
+                force: false,
+                tags,
+                set_upstream,
+                ..
+            }) => Some(RetryTarget::Known(ForcePushOffer {
+                remote: remote.clone(),
+                local: local.clone(),
+                remote_branch: remote_branch.clone(),
+                lease: String::new(),
+                tags: *tags,
+                set_upstream: *set_upstream,
+            })),
+            _ => None,
+        }
+    }
+
+    /// After a failed push: work out (in the background) whether it was
+    /// refused because the branch was rewritten — the push destination
+    /// git used has a remote-tracking commit the branch does not contain —
+    /// and if so offer a lease-protected force for exactly that target.
+    fn consider_force_retry(&mut self, target: RetryTarget, cx: &mut Context<Self>) {
+        let repo = self.repo.clone();
+        self.pending_lookups += 1;
+        cx.spawn(async move |this, cx| {
+            let offer = cx
+                .background_spawn(async move {
+                    let mut offer = match target {
+                        RetryTarget::Known(offer) => offer,
+                        RetryTarget::Plain(local) => {
+                            let (remote, remote_branch) =
+                                vcs::git::push_destination(&repo, &local)?;
+                            ForcePushOffer {
+                                remote,
+                                local,
+                                remote_branch,
+                                lease: String::new(),
+                                tags: false,
+                                set_upstream: false,
+                            }
+                        }
+                    };
+                    offer.lease = vcs::git::diverged_from_tracking(
+                        &repo,
+                        &offer.remote,
+                        &offer.remote_branch,
+                        &offer.local,
+                    )?;
+                    Some(offer)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.pending_lookups -= 1;
+                if let Some(offer) = offer {
+                    this.offer_force_push(offer, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn offer_force_push(&mut self, offer: ForcePushOffer, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Force push?".to_string(),
+            message: format!(
+                "{}/{} has commits `{}` does not (this branch was rewritten, by an amend or rebase). Replace them? The push is refused if the remote moved on from {} (what you last fetched) or has commits you never integrated. Fetching and merging or rebasing instead keeps them.",
+                offer.remote,
+                offer.remote_branch,
+                offer.local,
+                &offer.lease[..offer.lease.len().min(8)]
+            ),
+            confirm_label: "Force Push".to_string(),
+            kind: ConfirmKind::ForcePush { tab, offer },
+        }));
+    }
+
+    /// Run a confirmed forced push for exactly the offered target.
+    pub fn force_push(&mut self, offer: ForcePushOffer, cx: &mut Context<Self>) {
+        self.run_op(
+            "Force push",
+            Op::Git(GitOp::PushTo {
+                remote: offer.remote,
+                local: offer.local,
+                remote_branch: offer.remote_branch,
+                force: true,
+                lease: Some(offer.lease),
+                tags: offer.tags,
+                set_upstream: offer.set_upstream,
+            }),
+            false,
+            cx,
+        );
+    }
+
+    /// Open the Push... dialog for the current branch (after capturing the
+    /// target's remote-tracking commit, which a forced push then leases).
+    pub fn open_push_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.repo.kind != VcsKind::Git {
+            return;
+        }
+        let Some(branch) = self
+            .snapshot
+            .branches
+            .iter()
+            .find(|b| b.is_current && !b.is_remote)
+            .map(|b| b.name.clone())
+        else {
+            self.emit_toast("Check out a branch to push".to_string(), true, cx);
+            return;
+        };
+        let Some(default_remote) = self
+            .snapshot
+            .remotes
+            .iter()
+            .find(|r| r.name == "origin")
+            .or_else(|| self.snapshot.remotes.first())
+            .map(|r| r.name.clone())
+        else {
+            self.emit_toast(
+                "Add a remote first (Remotes > Add Remote...)".to_string(),
+                true,
+                cx,
+            );
+            return;
+        };
+        let target = self
+            .snapshot
+            .upstream
+            .clone()
+            .unwrap_or_else(|| format!("{default_remote}/{branch}"));
+        let set_upstream = self.snapshot.upstream.is_none();
+        let remotes: Vec<String> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let repo = self.repo.clone();
+        self.pending_lookups += 1;
+        cx.spawn(async move |this, cx| {
+            let lookup = target.clone();
+            let lease = cx
+                .background_spawn(async move {
+                    let names: Vec<&str> = remotes.iter().map(String::as_str).collect();
+                    let (remote, remote_branch) = vcs::parse_push_target(&lookup, &names).ok()?;
+                    vcs::git::tracking_commit(&repo, &remote, &remote_branch)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.pending_lookups -= 1;
+                cx.emit(RepoEvent::PushOptions {
+                    tab: cx.entity(),
+                    branch,
+                    lease: lease.map(|oid| (target.clone(), oid)),
+                    target,
+                    set_upstream,
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Push with options; false (with a toast) when nothing started.
+    /// `lease` is the (target, commit) captured when the dialog opened: a
+    /// forced push to that target leases that commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_with_options(
+        &mut self,
+        local: String,
+        target: &str,
+        force: bool,
+        tags: bool,
+        set_upstream: bool,
+        lease: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let remotes: Vec<&str> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        let (remote, remote_branch) = match vcs::parse_push_target(target, &remotes) {
+            Ok(target) => target,
+            Err(err) => {
+                self.emit_toast(err, true, cx);
+                return false;
+            }
+        };
+        if self.busy(cx) {
+            return false;
+        }
+        let lease = lease
+            .filter(|(leased, _)| leased.trim() == target.trim())
+            .map(|(_, oid)| oid);
+        if set_upstream && remote_branch != local {
+            self.emit_toast(
+                format!(
+                    "Tracking `{remote}/{remote_branch}` from `{local}`: with Git's default push.default, a plain Push then refuses the different name"
+                ),
+                false,
+                cx,
+            );
+        }
+        let label = if force { "Force push" } else { "Push" };
+        self.run_op(
+            label,
+            Op::Git(GitOp::PushTo {
+                remote,
+                local,
+                remote_branch,
+                force,
+                lease,
+                tags,
+                set_upstream,
+            }),
+            false,
+            cx,
+        );
+        true
+    }
+
+    /// Push one tag (or all, None) to where a plain push of the current
+    /// branch goes (its push remote), else origin, else the first remote.
+    pub fn push_tags(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
+        let current = self
+            .snapshot
+            .branches
+            .iter()
+            .find(|b| b.is_current && !b.is_remote)
+            .map(|b| b.name.clone());
+        let remotes: Vec<String> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let repo = self.repo.clone();
+        self.pending_lookups += 1;
+        cx.spawn(async move |this, cx| {
+            let pushed_to = cx
+                .background_spawn(async move {
+                    current.and_then(|branch| vcs::git::push_destination(&repo, &branch))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.pending_lookups -= 1;
+                let remote = pushed_to
+                    .map(|(remote, _)| remote)
+                    .or_else(|| remotes.iter().find(|r| *r == "origin").cloned())
+                    .or_else(|| remotes.first().cloned());
+                let Some(remote) = remote else {
+                    this.emit_toast(
+                        "Add a remote first (Remotes > Add Remote...)".to_string(),
+                        true,
+                        cx,
+                    );
+                    return;
+                };
+                let label = if tag.is_some() {
+                    "Push tag"
+                } else {
+                    "Push tags"
+                };
+                this.run_op(label, Op::Git(GitOp::PushTags { remote, tag }), false, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn prompt_rename_branch(&mut self, name: String, cx: &mut Context<Self>) {
         let tab = cx.entity();
         let input = cx.new(|cx| {
@@ -3917,6 +4235,25 @@ fn summarize_output(output: &str, label: &str) -> String {
     } else {
         first_line.to_string()
     }
+}
+
+/// What a failed push targeted.
+pub(crate) enum RetryTarget {
+    /// A plain `git push` of this branch (destination resolved later).
+    Plain(String),
+    Known(ForcePushOffer),
+}
+
+/// A forced push to offer: exactly the target that was refused, leasing
+/// the remote-tracking commit seen.
+#[derive(Clone, Debug)]
+pub struct ForcePushOffer {
+    pub remote: String,
+    pub local: String,
+    pub remote_branch: String,
+    pub lease: String,
+    pub tags: bool,
+    pub set_upstream: bool,
 }
 
 #[cfg(test)]

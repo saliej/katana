@@ -2471,6 +2471,202 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
 }
 
 #[test]
+fn scripted_ui_git_push_options_force_and_tags() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = make_git_repo("git-push-options");
+    let bare = temp_dir("git-push-options-remote");
+    run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &bare.path().display().to_string(),
+        ],
+    );
+    run_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+    let mut child = katana_cmd()
+        .arg("--control")
+        .arg(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana --control");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut send = |command: &str| -> Value {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+        let response = read_line_value(&mut reader);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        response["result"].clone()
+    };
+    let remote_head = |branch: &str| {
+        let out = git_cmd(&bare, &["rev-parse", "--verify", "-q", branch])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let local_head = || {
+        let out = git_cmd(&repo, &["rev-parse", "HEAD"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    send("wait");
+    // Push... to a differently named branch, without changing the upstream.
+    send("push-dialog");
+    // Opens after capturing the target's remote-tracking commit.
+    let started = Instant::now();
+    let overlay = loop {
+        let overlay = send("state")["overlay"].clone();
+        if overlay["type"] != "none" || started.elapsed() > Duration::from_secs(5) {
+            break overlay;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(overlay["type"], "push", "{overlay}");
+    assert_eq!(overlay["target"], "origin/main");
+    assert_eq!(overlay["set_upstream"], false);
+    send("dialog-submit origin/review");
+    send("wait");
+    assert_eq!(remote_head("review"), local_head());
+    assert_eq!(send("state")["tabs"][0]["upstream"], "origin/main");
+
+    let wait_overlay = |send: &mut dyn FnMut(&str) -> Value| {
+        let started = Instant::now();
+        loop {
+            let overlay = send("state")["overlay"].clone();
+            if overlay["type"] != "none" || started.elapsed() > Duration::from_secs(5) {
+                break overlay;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // A rewritten branch is rejected; Katana offers a lease-protected force.
+    run_git(&repo, &["commit", "-q", "--amend", "-m", "Rewritten"]);
+    send("refresh");
+    send("wait");
+    send("push");
+    send("wait");
+    let overlay = wait_overlay(&mut send);
+    assert_eq!(
+        overlay["title"],
+        "Force push?",
+        "{overlay} {}",
+        send("state")["toasts"]
+    );
+    assert!(
+        overlay["message"].to_string().contains("origin/main"),
+        "{overlay}"
+    );
+    send("dialog-confirm");
+    send("wait");
+    assert_eq!(
+        remote_head("main"),
+        local_head(),
+        "{}",
+        send("state")["toasts"]
+    );
+
+    // Someone else pushed (not fetched here): rejected, but no force is
+    // offered (it would throw their work away).
+    let other = temp_dir("git-push-options-other");
+    run_git(
+        other.path(),
+        &["clone", "-q", &bare.path().display().to_string(), "o"],
+    );
+    let other_repo = other.path().join("o");
+    run_git(
+        &other_repo,
+        &[
+            "-c",
+            "user.name=O",
+            "-c",
+            "user.email=o@x",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Theirs",
+        ],
+    );
+    run_git(&other_repo, &["push", "-q", "origin", "main"]);
+    run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "Mine"]);
+    send("refresh");
+    send("wait");
+    send("push");
+    send("wait");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        send("state")["overlay"]["type"],
+        "none",
+        "no force offer for unfetched work"
+    );
+
+    // Triangular: pushes go to a fork (pushRemote); the offer targets the
+    // fork, not the upstream.
+    let fork = temp_dir("git-push-options-fork");
+    run_git(&fork, &["init", "-q", "--bare", "-b", "main"]);
+    run_git(
+        &repo,
+        &["remote", "add", "fork", &fork.path().display().to_string()],
+    );
+    run_git(&repo, &["push", "-q", "fork", "main"]);
+    run_git(&repo, &["config", "branch.main.pushRemote", "fork"]);
+    run_git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "--allow-empty",
+            "-m",
+            "Rewritten again",
+        ],
+    );
+    send("refresh");
+    send("wait");
+    send("push");
+    send("wait");
+    let overlay = wait_overlay(&mut send);
+    assert!(
+        overlay["message"].to_string().contains("fork/main"),
+        "{overlay}"
+    );
+    send("dialog-confirm");
+    send("wait");
+    let fork_head = git_cmd(&fork, &["rev-parse", "main"]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&fork_head.stdout).trim(),
+        local_head()
+    );
+    run_git(&repo, &["config", "--unset", "branch.main.pushRemote"]);
+
+    // Tags: one, then all.
+    run_git(&repo, &["tag", "v1"]);
+    run_git(&repo, &["tag", "v2"]);
+    send("refresh");
+    send("wait");
+    send("sidebar-click section:tags");
+    send("sidebar-menu tag:v1");
+    send("menu-run Push Tag 'v1'");
+    send("wait");
+    assert!(!remote_head("refs/tags/v1").is_empty());
+    assert!(remote_head("refs/tags/v2").is_empty(), "only the one tag");
+    send("sidebar-menu section:tags");
+    send("menu-run Push All Tags");
+    send("wait");
+    assert!(!remote_head("refs/tags/v2").is_empty());
+    send("quit");
+    let _ = wait_with_timeout(child, Duration::from_secs(10));
+}
+
+#[test]
 fn scripted_ui_git_renames_branches_sets_upstreams_and_deletes_remote_branches() {
     if !display_available() {
         eprintln!("skipping UI script test: no display server available");

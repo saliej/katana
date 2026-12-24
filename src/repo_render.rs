@@ -404,6 +404,14 @@ impl RepoView {
                 ui::icon_pill_button("tb-push", ui::Icon::Push, "Push", true, busy)
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.push(cx))),
             )
+            .when(kind == VcsKind::Git, |row| {
+                // Push with options (target, force with lease, tags).
+                row.child(
+                    ui::pill_button("tb-push-options", "Push...", false, busy).on_click(
+                        cx.listener(|this, _: &ClickEvent, _window, cx| this.open_push_dialog(cx)),
+                    ),
+                )
+            })
             .child(
                 ui::pill_button(
                     "tb-refresh",

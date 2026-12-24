@@ -66,6 +66,27 @@ pub struct FileHistoryDialog {
     pub commits: Vec<Commit>,
 }
 
+/// Push with options: target, force with lease, tags, upstream.
+#[derive(Clone)]
+pub struct PushDialog {
+    pub tab: Entity<RepoView>,
+    pub branch: String,
+    pub target: Entity<Editor>,
+    /// (target, remote-tracking commit) captured when it opened.
+    pub lease: Option<(String, String)>,
+    pub force: bool,
+    pub tags: bool,
+    pub set_upstream: bool,
+}
+
+/// The Push dialog's switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushOption {
+    Force,
+    Tags,
+    SetUpstream,
+}
+
 /// Choosing files of a jj change to split off or squash into the parent.
 #[derive(Clone)]
 pub struct FilesDialog {
@@ -117,6 +138,7 @@ pub enum Overlay {
     Confirm(ConfirmDialog),
     Clone(CloneDialog),
     AddRemote(AddRemoteDialog),
+    Push(PushDialog),
     Files(FilesDialog),
     Describe(DescribeDialog),
     Blame(BlameDialog),
@@ -184,6 +206,7 @@ pub enum CmdId {
     UpdateSubmodules,
     GoStashes,
     AddRemote,
+    PushOptions,
     CherryPick,
     Revert,
     ResetSoft,
@@ -810,6 +833,31 @@ impl KatanaApp {
                 }));
                 cx.notify();
             }
+            RepoEvent::PushOptions {
+                tab,
+                branch,
+                target,
+                set_upstream,
+                lease,
+            } => {
+                let input = cx.new(|cx| {
+                    let mut editor = Editor::new("remote/branch", false, cx);
+                    editor.set_text(target.clone(), cx);
+                    editor
+                });
+                app.invalidate_overlay_request();
+                app.pending_focus = Some(input.read(cx).focus_handle.clone());
+                app.overlay = Some(Overlay::Push(PushDialog {
+                    tab: tab.clone(),
+                    branch: branch.clone(),
+                    target: input,
+                    lease: lease.clone(),
+                    force: false,
+                    tags: false,
+                    set_upstream: *set_upstream,
+                }));
+                cx.notify();
+            }
             RepoEvent::Prompt(dialog) => {
                 app.invalidate_overlay_request();
                 app.pending_focus = Some(dialog.input.read(cx).focus_handle.clone());
@@ -1318,6 +1366,9 @@ impl KatanaApp {
             } => {
                 tab.update(cx, |view, cx| view.delete_remote_branch(remote, branch, cx));
             }
+            ConfirmKind::ForcePush { tab, offer } => {
+                tab.update(cx, |view, cx| view.force_push(offer, cx));
+            }
             ConfirmKind::CloseRepo { tab } => {
                 if let Some(index) = self.tabs.iter().position(|t| t.view == tab) {
                     self.close_tab(index, cx);
@@ -1388,6 +1439,44 @@ impl KatanaApp {
             default_name,
             error: None,
         }));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_push_option(&mut self, option: PushOption, cx: &mut Context<Self>) {
+        if let Some(Overlay::Push(dialog)) = &mut self.overlay {
+            let flag = match option {
+                PushOption::Force => &mut dialog.force,
+                PushOption::Tags => &mut dialog.tags,
+                PushOption::SetUpstream => &mut dialog.set_upstream,
+            };
+            *flag = !*flag;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_push(&mut self, cx: &mut Context<Self>) {
+        let Some(Overlay::Push(dialog)) = self.overlay.take() else {
+            return;
+        };
+        let target = dialog.target.read(cx).text().to_string();
+        let started = dialog.tab.update(cx, |view, cx| {
+            view.push_with_options(
+                dialog.branch.clone(),
+                &target,
+                dialog.force,
+                dialog.tags,
+                dialog.set_upstream,
+                dialog.lease.clone(),
+                cx,
+            )
+        });
+        if started {
+            if let Some(view) = self.active_view() {
+                self.pending_focus = Some(view.read(cx).focus_handle());
+            }
+        } else {
+            self.overlay = Some(Overlay::Push(dialog));
+        }
         cx.notify();
     }
 
@@ -2038,6 +2127,14 @@ impl KatanaApp {
                 context: None,
             },
             PaletteItem {
+                id: CmdId::PushOptions,
+                label: "Push...".into(),
+                detail: "Push to a chosen branch, force with lease, include tags".into(),
+                shortcut: "",
+                enabled: has_tab && !is_jj,
+                context: None,
+            },
+            PaletteItem {
                 id: CmdId::AddRemote,
                 label: "Add remote…".into(),
                 detail: "Add a named remote URL to this repository".into(),
@@ -2586,6 +2683,11 @@ impl KatanaApp {
                     });
                 }
             }
+            CmdId::PushOptions => {
+                if let Some(view) = active {
+                    view.update(cx, |view, cx| view.open_push_dialog(cx));
+                }
+            }
             CmdId::AddRemote => {
                 if let Some(view) = active {
                     view.update(cx, |view, cx| view.prompt_add_remote(cx));
@@ -2821,6 +2923,7 @@ impl KatanaApp {
             // Enter adds a line; Ctrl+Enter (or Save) submits.
             Some(Overlay::Describe(_)) => {}
             Some(Overlay::Files(_)) => self.submit_files(true, cx),
+            Some(Overlay::Push(_)) => self.submit_push(cx),
             Some(Overlay::Help)
             | Some(Overlay::Blame(_))
             | Some(Overlay::FileHistory(_))
@@ -2885,6 +2988,7 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
         Overlay::AddRemote(dialog) => &dialog.tab == view,
         Overlay::Describe(dialog) => &dialog.tab == view,
         Overlay::Files(dialog) => &dialog.tab == view,
+        Overlay::Push(dialog) => &dialog.tab == view,
         Overlay::Confirm(dialog) => match &dialog.kind {
             ConfirmKind::DiscardFile { tab, .. }
             | ConfirmKind::RestoreJjFile { tab, .. }
@@ -2903,6 +3007,7 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | ConfirmKind::JjOpRestore { tab, .. }
             | ConfirmKind::JjOpRevert { tab, .. }
             | ConfirmKind::DeleteRemoteBranch { tab, .. }
+            | ConfirmKind::ForcePush { tab, .. }
             | ConfirmKind::CloseRepo { tab } => tab == view,
             ConfirmKind::Quit => false,
         },

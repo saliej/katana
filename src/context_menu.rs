@@ -73,6 +73,8 @@ pub enum MenuAction {
     JjRebaseCurrentHere(String),
     // Sidebar items.
     NewBranch,
+    /// Git: push one tag, or all (None).
+    PushTags(Option<String>),
     /// Git: ask for a new name.
     RenameBranch(String),
     /// Git: ask which remote branch to track.
@@ -426,6 +428,10 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                     "Checkout",
                     MenuAction::CheckoutCommit(name.clone()),
                 ));
+                entries.push(MenuEntry::item(
+                    format!("Push Tag '{name}'"),
+                    MenuAction::PushTags(Some(name.clone())),
+                ));
                 entries.push(MenuEntry::Separator);
             }
             entries.push(MenuEntry::item(
@@ -499,6 +505,9 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                 ));
             }
             entries
+        }
+        (SidebarItem::Header(SectionKey::Tags), VcsKind::Git) => {
+            vec![MenuEntry::item("Push All Tags", MenuAction::PushTags(None))]
         }
         (SidebarItem::Header(SectionKey::Tags), _) | (SidebarItem::Folder, _) => Vec::new(),
     }

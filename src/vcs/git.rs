@@ -1,13 +1,12 @@
 //! Git backend: talks to the `git` CLI.
-
 mod startup;
-mod submodules;
 
-use std::collections::HashSet;
-use std::path::Path;
+mod submodules;
 
 use super::*;
 use crate::file_tree::{FileContent, MAX_VIEW_BYTES, classify};
+use std::collections::HashSet;
+use std::path::Path;
 
 fn open_native(cwd: &Path) -> gix::Result<gix::Repository> {
     gix::open::Options::default()
@@ -45,6 +44,63 @@ fn prune_flag(cwd: &Path) -> &'static str {
     } else {
         "--prune"
     }
+}
+
+/// Where a plain `git push` of `local` goes: git's push remote
+/// (`pushRemote`, `pushDefault`, the upstream's remote) and branch.
+pub fn push_destination(repo: &Repo, local: &str) -> Option<(String, String)> {
+    validate_ref_name(local).ok()?;
+    let out = git_str(
+        &repo.path,
+        &[
+            "for-each-ref",
+            "--format=%(push:remotename)%09%(push)",
+            &format!("refs/heads/{local}"),
+        ],
+    )
+    .ok()?;
+    let line = out.lines().next()?;
+    let (remote, tracking) = line.split_once('\t').unwrap_or((line, ""));
+    let remote = remote.trim();
+    if remote.is_empty() || remote == "." {
+        return None;
+    }
+    // `%(push)` is empty in a triangular setup, where git pushes to the
+    // same name.
+    let branch = tracking
+        .trim()
+        .strip_prefix(&format!("refs/remotes/{remote}/"))
+        .unwrap_or(local);
+    Some((remote.to_string(), branch.to_string()))
+}
+
+/// The remote-tracking commit of `remote`/`branch`, when `local` has
+/// diverged from it (it is not an ancestor): a push was rejected because
+/// the branch was rewritten, not because of unfetched work.
+pub fn diverged_from_tracking(
+    repo: &Repo,
+    remote: &str,
+    branch: &str,
+    local: &str,
+) -> Option<String> {
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    let oid = git_str(&repo.path, &["rev-parse", "--verify", "-q", &tracking]).ok()?;
+    let oid = oid.trim().to_string();
+    let local_ref = format!("refs/heads/{local}");
+    let ancestor = git_str(
+        &repo.path,
+        &["merge-base", "--is-ancestor", &oid, &local_ref],
+    )
+    .is_ok();
+    (!ancestor).then_some(oid)
+}
+
+/// The remote-tracking commit of `remote`/`branch`, if there is one.
+pub fn tracking_commit(repo: &Repo, remote: &str, branch: &str) -> Option<String> {
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    git_str(&repo.path, &["rev-parse", "--verify", "-q", &tracking])
+        .ok()
+        .map(|oid| oid.trim().to_string())
 }
 
 fn has_head(cwd: &Path) -> bool {
@@ -1624,6 +1680,61 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
                 let _ = git_str(cwd, &["remote", "set-head", remote, "-d"]);
             }
             Ok(out)
+        }
+        GitOp::PushTo {
+            remote,
+            local,
+            remote_branch,
+            force,
+            lease,
+            tags,
+            set_upstream,
+        } => {
+            validate_remote_name(remote)?;
+            validate_ref_name(local)?;
+            validate_ref_name(remote_branch)?;
+            let mut args = vec!["push".to_string()];
+            if *force {
+                match lease {
+                    Some(expected) => {
+                        if !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(format!("`{expected}` is not a commit id"));
+                        }
+                        args.push(format!(
+                            "--force-with-lease=refs/heads/{}:{expected}",
+                            remote_branch.trim()
+                        ));
+                    }
+                    None => args.push("--force-with-lease".to_string()),
+                }
+                // Refuse if the remote has commits never integrated locally
+                // (a background fetch alone does not make it safe).
+                args.push("--force-if-includes".to_string());
+            }
+            if *tags {
+                args.push("--follow-tags".to_string());
+            }
+            if *set_upstream {
+                args.push("--set-upstream".to_string());
+            }
+            args.push(remote.trim().to_string());
+            args.push(format!(
+                "refs/heads/{}:refs/heads/{}",
+                local.trim(),
+                remote_branch.trim()
+            ));
+            combined_output(cwd, "git", &args)
+        }
+        GitOp::PushTags { remote, tag } => {
+            validate_remote_name(remote)?;
+            match tag {
+                Some(tag) => {
+                    validate_ref_name(tag)?;
+                    let refspec = format!("refs/tags/{}", tag.trim());
+                    git_combined(cwd, &["push", remote.trim(), &refspec])
+                }
+                None => git_combined(cwd, &["push", remote.trim(), "--tags"]),
+            }
         }
         GitOp::PushSetUpstream {
             remote,

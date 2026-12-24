@@ -239,6 +239,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && !view.file_diff_checking
                 && !view.resolving_push
                 && !view.stash_loading
+                && view.pending_lookups == 0
                 && view
                     .settings_page
                     .as_ref()
@@ -476,6 +477,25 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                 }
                 _ => app.submit_files(false, cx),
             }
+            ok(json!(rest))
+        }
+        "push-dialog" => {
+            // Open the Push... dialog; `push-option <force|tags|upstream>`
+            // toggles its switches.
+            let Some(view) = active else {
+                return err("no active repository");
+            };
+            view.update(cx, |v, cx| v.open_push_dialog(cx));
+            ok(json!("push-dialog"))
+        }
+        "push-option" => {
+            let option = match rest.trim() {
+                "force" => crate::app::PushOption::Force,
+                "tags" => crate::app::PushOption::Tags,
+                "upstream" => crate::app::PushOption::SetUpstream,
+                _ => return err("usage: push-option <force|tags|upstream>"),
+            };
+            app.toggle_push_option(option, cx);
             ok(json!(rest))
         }
         "sidebar-filter" => {
@@ -1391,6 +1411,14 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
             match app.overlay.clone() {
                 Some(Overlay::Palette) => app.palette_run_selected(cx),
                 Some(Overlay::Files(_)) => app.submit_files(true, cx),
+                Some(Overlay::Push(dialog)) => {
+                    // `dialog-submit [remote/branch]`.
+                    if !rest.is_empty() {
+                        let text = unescape(rest);
+                        dialog.target.update(cx, |ed, cx| ed.set_text(text, cx));
+                    }
+                    app.submit_push(cx);
+                }
                 Some(Overlay::OpenRepo(dialog)) => {
                     if !rest.is_empty() {
                         let text = unescape(rest);
@@ -1823,6 +1851,14 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
             "rev": dialog.rev,
             "files": dialog.files.iter().map(|f| f.label.clone()).collect::<Vec<_>>(),
             "checked": dialog.checked,
+        }),
+        Some(Overlay::Push(dialog)) => json!({
+            "type": "push",
+            "branch": dialog.branch,
+            "target": dialog.target.read(cx).text(),
+            "force": dialog.force,
+            "tags": dialog.tags,
+            "set_upstream": dialog.set_upstream,
         }),
         Some(Overlay::AddRemote(dialog)) => json!({
             "type": "add_remote",

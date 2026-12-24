@@ -180,6 +180,15 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   a bookmark **Move to Working Copy** / **Move to Parent of Working Copy**
   (where `jj commit` leaves the work) and **Rename...**; remote bookmarks
   **Track** / **Untrack**. Moves use change ids, so they follow rewrites.
+- Git **Push...** (next to Push, or the palette): push to another branch
+  (`remote/branch`), **Force (with lease)**, **Include tags**
+  (`--follow-tags`) and **Set as upstream**. When a push is rejected because
+  the branch was rewritten (amend, rebase: the branch no longer contains the
+  remote-tracking commit of where git pushed it), Katana offers to force that
+  exact destination with a lease on the commit you last saw, plus
+  `--force-if-includes`; a rejection caused by unfetched work gets no offer.
+  Tags: **Push Tag** on a tag, **Push All Tags** on the Tags section (to the
+  branch's push remote).
 - **Remotes panel**: list remotes and URLs, add remote, remove remote
   (confirmation), fetch a single remote, prune remote-tracking refs, copy URL.
 - **Credentials**: when git or ssh needs a user name, password, personal
