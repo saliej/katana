@@ -611,6 +611,25 @@ fn validate_bookmark_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `trunk()` resolves to the root commit (no remote main branch).
+pub fn trunk_is_root(repo: &Repo) -> bool {
+    jj_read(
+        &repo.path,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            "trunk()",
+            "-T",
+            "commit_id ++ \"\\n\"",
+        ],
+    )
+    .is_ok_and(|out| {
+        let ids: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        ids.is_empty() || ids.iter().all(|id| id.bytes().all(|b| b == b'0'))
+    })
+}
+
 fn validate_remote_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
@@ -677,6 +696,21 @@ pub fn run_shared(repo: &Repo, op: &SharedOp) -> Result<String, String> {
 pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
     let cwd = &repo.path;
     match op {
+        JjOp::Rebase { mode, rev, onto } => {
+            validate_rev(rev)?;
+            validate_rev(onto)?;
+            let out = jj_combined(
+                cwd,
+                &["rebase", mode.flag(), rev.trim(), "--onto", onto.trim()],
+            )?;
+            // jj records conflicts instead of stopping: say so up front
+            // (the toast shows the first line).
+            Ok(if out.contains("New conflicts appeared") {
+                format!("Rebased, with new conflicts to resolve\n{out}")
+            } else {
+                out
+            })
+        }
         JjOp::Duplicate(rev) => {
             validate_rev(rev)?;
             jj_str(cwd, &["duplicate", rev.trim()])

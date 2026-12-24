@@ -439,6 +439,11 @@ pub enum PromptKind {
         tab: Entity<RepoView>,
         old: String,
     },
+    JjRebase {
+        tab: Entity<RepoView>,
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+    },
     Init {
         vcs: VcsKind,
     },
@@ -1680,6 +1685,7 @@ impl RepoView {
                 head_id: head_id.as_deref(),
                 branches: &self.snapshot.branches,
                 divergent: &self.divergent_changes(),
+                working_copy_ancestors: &self.working_copy_ancestors(),
             },
         );
         self.context_menu = Some(ContextMenuState {
@@ -1814,6 +1820,10 @@ impl RepoView {
             }
             MenuAction::JjPushChange(rev) => self.jj_push_change(rev, cx),
             MenuAction::JjDescribe(rev) => self.request_describe(rev, cx),
+            MenuAction::JjRebaseOnto { mode, rev } => self.prompt_jj_rebase(mode, rev, cx),
+            MenuAction::JjRebaseCurrentHere(onto) => {
+                self.jj_rebase(crate::vcs::JjRebaseMode::Branch, "@".to_string(), onto, cx);
+            }
         }
         cx.notify();
     }
@@ -2225,6 +2235,112 @@ impl RepoView {
                 this.open_describe(&commit, message, cx);
             }
         })
+    }
+
+    /// The loaded ancestors of the working copy (commit ids, jj).
+    fn working_copy_ancestors(&self) -> HashSet<String> {
+        let commits = &self.snapshot.commits;
+        let by_id: HashMap<&str, &Commit> = commits.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut ancestors = HashSet::new();
+        let mut stack: Vec<&str> = commits
+            .iter()
+            .filter(|c| c.is_working_copy)
+            .flat_map(|c| c.parents.iter().map(String::as_str))
+            .collect();
+        while let Some(id) = stack.pop() {
+            if ancestors.insert(id.to_string())
+                && let Some(commit) = by_id.get(id)
+            {
+                stack.extend(commit.parents.iter().map(String::as_str));
+            }
+        }
+        ancestors
+    }
+
+    /// Ask where to rebase. `trunk()` is offered unless it means the root
+    /// commit (a repository without a remote main branch), checked first.
+    fn prompt_jj_rebase(
+        &mut self,
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let trunk_is_root = cx
+                .background_spawn(async move { vcs::jj::trunk_is_root(&repo) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.open_jj_rebase_prompt(mode, rev, !trunk_is_root, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_jj_rebase_prompt(
+        &mut self,
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+        offer_trunk: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::vcs::JjRebaseMode;
+        let tab = cx.entity();
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new("bookmark, change id or revset", false, cx);
+            if offer_trunk {
+                editor.set_text("trunk()", cx);
+            }
+            editor
+        });
+        let short: String = rev.chars().take(8).collect();
+        let what = match mode {
+            JjRebaseMode::Revision => {
+                format!("{short} alone (its descendants move onto its parent)")
+            }
+            JjRebaseMode::Source => format!("{short} and its descendants"),
+            JjRebaseMode::Branch => format!("the branch containing {short}"),
+        };
+        let trunk = if offer_trunk {
+            " trunk() is the main branch;"
+        } else {
+            ""
+        };
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Rebase".to_string(),
+            description: format!(
+                "Rebase {what} onto a bookmark, change id or revset ({trunk} several commits make it a merge):"
+            ),
+            confirm_label: "Rebase".to_string(),
+            input,
+            kind: PromptKind::JjRebase { tab, mode, rev },
+        }));
+    }
+
+    /// Returns false (with a toast) when nothing was started.
+    pub fn jj_rebase(
+        &mut self,
+        mode: crate::vcs::JjRebaseMode,
+        rev: String,
+        onto: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let onto = onto.trim().to_string();
+        if onto.is_empty() {
+            self.emit_toast("Enter where to rebase onto".to_string(), true, cx);
+            return false;
+        }
+        if self.busy(cx) {
+            return false;
+        }
+        self.run_op(
+            "Rebase",
+            Op::Jj(JjOp::Rebase { mode, rev, onto }),
+            false,
+            cx,
+        );
+        true
     }
 
     pub fn jj_new(&mut self, cx: &mut Context<Self>) {

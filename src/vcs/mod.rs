@@ -602,9 +602,37 @@ pub enum GitOp {
     ResetSubmodule(String),
 }
 
+/// What a jj rebase moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JjRebaseMode {
+    /// The change alone (`-r`); its descendants stay, on its parent.
+    Revision,
+    /// The change and its descendants (`-s`).
+    Source,
+    /// The whole branch the change is on, relative to the destination
+    /// (`-b`).
+    Branch,
+}
+
+impl JjRebaseMode {
+    pub fn flag(self) -> &'static str {
+        match self {
+            JjRebaseMode::Revision => "-r",
+            JjRebaseMode::Source => "-s",
+            JjRebaseMode::Branch => "-b",
+        }
+    }
+}
+
 /// Operations only meaningful for Jujutsu repositories.
 #[derive(Clone, Debug)]
 pub enum JjOp {
+    /// `jj rebase <mode> <rev> --onto <onto>`.
+    Rebase {
+        mode: JjRebaseMode,
+        rev: String,
+        onto: String,
+    },
     Describe(String),
     /// Set the description of any change (empty clears it).
     DescribeRev {
