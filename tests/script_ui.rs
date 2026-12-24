@@ -180,6 +180,26 @@ fn parse_lines(output: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Kills the app if the test fails, so no window is left waiting (and
+/// holding the test runner's output open).
+struct KillOnPanic(u32);
+
+impl Drop for KillOnPanic {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        #[cfg(unix)]
+        let _ = Command::new("kill")
+            .args(["-9", &self.0.to_string()])
+            .status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &self.0.to_string()])
+            .status();
+    }
+}
+
 fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> std::process::Output {
     let start = Instant::now();
     loop {
@@ -367,6 +387,7 @@ fn scripted_ui_controls_real_app() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     {
         let stdin = child.stdin.as_mut().unwrap();
         writeln!(stdin, "wait").unwrap();
@@ -692,6 +713,7 @@ fn control_refresh_reloads_changed_file_diff() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let stdout = child.stdout.take().expect("child stdout");
     let mut reader = BufReader::new(stdout);
@@ -1724,6 +1746,7 @@ fn file_watcher_refreshes_on_outside_changes_only() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
@@ -1816,6 +1839,7 @@ fn file_watcher_follows_linked_worktrees_and_moved_directories() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
@@ -1903,6 +1927,7 @@ fn file_watcher_does_not_loop_on_jj_operations() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
@@ -1965,6 +1990,7 @@ fn scripted_ui_repository_settings_edit_git_config_and_test_remotes() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
@@ -2109,6 +2135,7 @@ fn scripted_ui_repository_settings_edit_jj_repo_config() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
@@ -2206,6 +2233,7 @@ fn scripted_ui_asks_for_https_credentials() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
@@ -2314,6 +2342,7 @@ fn scripted_ui_add_remote_dialog_takes_a_bare_url() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
@@ -2380,6 +2409,7 @@ fn scripted_ui_push_asks_for_an_upstream_and_errors_only_toast() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn katana --control");
+    let _kill = KillOnPanic(child.id());
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut send = |command: &str| -> Value {
