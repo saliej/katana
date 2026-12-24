@@ -6,6 +6,8 @@ mod app_render;
 mod askpass;
 mod avatar;
 mod commit_panel;
+mod conflict;
+mod conflict_view;
 mod context_menu;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod desktop_entry;
@@ -126,7 +128,7 @@ fn main() {
              abort-op, skip-op, duplicate, new-child, stash-push, stash-apply, stash-pop, stash-drop,\n\
              stash-clear, fetch, pull, push, blame, file-history (async; follow with wait),\n\
              command-log, palette-open, palette-query, palette-select, palette-run, dialog-submit,\n\
-             dialog-confirm, dialog-cancel, dialog-remember, wait, state, quit.",
+             conflict-choose, conflict-save, conflict-take, dialog-confirm, dialog-cancel, dialog-remember, wait, state, quit.",
             version::long()
         );
         return;

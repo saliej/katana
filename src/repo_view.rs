@@ -521,6 +521,9 @@ pub struct RepoView {
     pub(crate) remote_tests: HashMap<String, crate::repo_settings::RemoteTest>,
     /// A background (automatic) fetch is running.
     pub(crate) background_fetch: bool,
+    /// The selected conflicted file's conflicts.
+    pub(crate) conflict: Option<crate::conflict_view::ConflictEditor>,
+    pub(crate) conflict_request: u64,
     pub(crate) last_auto_fetch: std::time::Instant,
     pub(crate) auto_fetch_failed: bool,
     _subscriptions: Vec<Subscription>,
@@ -613,6 +616,8 @@ impl RepoView {
             settings_page: None,
             remote_tests: HashMap::new(),
             background_fetch: false,
+            conflict: None,
+            conflict_request: 0,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -1112,6 +1117,7 @@ impl RepoView {
     ) {
         self.file_diff_request += 1;
         let request_id = self.file_diff_request;
+        self.ensure_conflict_editor(cx);
         let Some(path) = self.selected_file.clone() else {
             self.file_diff = None;
             self.file_diff_loading = false;

@@ -20,6 +20,8 @@
 //!   context-menu [index|id]     open a commit's right-click menu
 //!   menu-run <label> [> <sub>]  run a menu item by its label path
 //!   menu-close                  close the context menu
+//!   conflict-choose <n> <ours|theirs|side k|both|both-reversed|base|edit text>
+//!   conflict-save | conflict-take <ours|theirs>  resolve the selected file
 //!   sidebar-click <key> [n]     click a sidebar row (n=2: double-click)
 //!   sidebar-menu <key>          open a sidebar row's right-click menu
 //!   sidebar-filter <text>       filter the sidebar tree
@@ -239,6 +241,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && !view.stats_loading
                 && !view.file_diff_loading
                 && !view.file_diff_checking
+                && view.conflict.as_ref().is_none_or(|c| !c.loading)
                 && view
                     .settings_page
                     .as_ref()
@@ -423,6 +426,60 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                     view.update(cx, |v, cx| v.test_remote(name, cx));
                 }
             }
+            ok(json!(rest))
+        }
+        "conflict-choose" | "conflict-save" | "conflict-take" => {
+            // `conflict-choose <n> <ours|theirs|side <k>|both|both-reversed|
+            // base|edit [text]>` resolves the selected file's nth conflict;
+            // `conflict-save` writes it; `conflict-take <ours|theirs>`
+            // resolves the whole file with one side.
+            let Some(view) = active else {
+                return err("no active repository");
+            };
+            match cmd {
+                "conflict-save" => {
+                    view.update(cx, |v, cx| v.save_conflict(cx));
+                    return ok(json!("saved"));
+                }
+                "conflict-take" => {
+                    let Some(path) = view.read(cx).selected_conflict() else {
+                        return err("the selected file is not conflicted");
+                    };
+                    let ours = match rest.trim() {
+                        "ours" => true,
+                        "theirs" => false,
+                        _ => return err("usage: conflict-take <ours|theirs>"),
+                    };
+                    view.update(cx, |v, cx| v.take_conflict_side(path, ours, cx));
+                    return ok(json!(rest));
+                }
+                _ => {}
+            }
+            let mut words = rest.splitn(2, char::is_whitespace);
+            let Some(index) = words.next().and_then(|n| n.parse::<usize>().ok()) else {
+                return err("usage: conflict-choose <n> <choice>");
+            };
+            let value = words.next().unwrap_or("").trim();
+            let (name, arg) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+            use crate::conflict::Choice;
+            let choice = match name {
+                "ours" => Choice::Side(0),
+                "theirs" => Choice::Side(1),
+                "side" => match arg.trim().parse::<usize>() {
+                    Ok(k) if k >= 1 => Choice::Side(k - 1),
+                    _ => return err("usage: conflict-choose <n> side <k>"),
+                },
+                "both" => Choice::All,
+                "both-reversed" => Choice::AllReversed,
+                "base" => Choice::Base,
+                "edit" => Choice::Custom(unescape(arg)),
+                _ => {
+                    return err(
+                        "choice: ours, theirs, side <k>, both, both-reversed, base or edit",
+                    );
+                }
+            };
+            view.update(cx, |v, cx| v.choose_conflict(index, choice, cx));
             ok(json!(rest))
         }
         "sidebar-filter" => {
@@ -1687,6 +1744,21 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                 "operations": operations,
                 "remotes": remotes,
                 "in_progress": view.snapshot.in_progress.map(|kind| kind.name()),
+                "conflict": view.conflict.as_ref().map(|c| json!({
+                    "path": c.path,
+                    "loading": c.loading,
+                    "markers": c.parts.is_some(),
+                    "open": c.open_count(),
+                    "error": c.error,
+                    "hunks": c.parts.as_ref().map(|parts| parts.iter().filter_map(|p| match p {
+                        crate::conflict::Part::Conflict(h) => Some(h),
+                        crate::conflict::Part::Clean(_) => None,
+                    }).zip(&c.choices).map(|(h, choice)| json!({
+                        "sides": h.sides.iter().map(|s| s.label.clone()).collect::<Vec<_>>(),
+                        "base": h.base.is_some(),
+                        "choice": choice.as_ref().map(|c| c.name()),
+                    })).collect::<Vec<_>>()),
+                })),
                 "settings_page": settings_page,
                 "remote_tests": remote_tests,
             });

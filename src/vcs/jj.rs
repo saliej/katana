@@ -75,9 +75,37 @@ fn is_zero_hash(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c == '0')
 }
 
-fn load_working_files(cwd: &Path) -> Result<Vec<ChangedFile>, String> {
+fn load_working_files(cwd: &Path, conflicted: bool) -> Result<Vec<ChangedFile>, String> {
     let raw = jj_read(cwd, &["diff", "-r", "@", "--summary"])?;
-    Ok(parse_summary(&raw))
+    let mut files = parse_summary(&raw);
+    if conflicted {
+        // Conflicted files, also those unchanged from the parents (the
+        // conflict came with them).
+        let raw = jj_read(
+            cwd,
+            &[
+                "file",
+                "list",
+                "-r",
+                "@",
+                "-T",
+                r#"if(conflict, path ++ "\n")"#,
+            ],
+        )?;
+        for path in raw.lines().filter(|p| !p.is_empty()) {
+            match files.iter_mut().find(|f| f.path == path) {
+                Some(file) => file.status = FileStatus::Conflicted,
+                None => files.push(ChangedFile {
+                    path: path.to_string(),
+                    orig_path: None,
+                    status: FileStatus::Conflicted,
+                    staged: false,
+                    unstaged: true,
+                }),
+            }
+        }
+    }
+    Ok(files)
 }
 
 fn parse_summary(raw: &str) -> Vec<ChangedFile> {
@@ -336,7 +364,7 @@ pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
     let cwd = &repo.path;
     let working_copy = load_working_copy(cwd)?;
     let commits = load_commits(cwd, &working_copy)?;
-    let files = load_working_files(cwd)?;
+    let files = load_working_files(cwd, working_copy.conflicted)?;
     let branches = load_bookmarks(cwd, &working_copy);
     let tags = load_tags(cwd);
     let operations = load_operations(cwd);
@@ -558,6 +586,24 @@ pub fn run_shared(repo: &Repo, op: &SharedOp) -> Result<String, String> {
             validate_remote_name(name)?;
             validate_remote_url(url)?;
             jj_str(cwd, &["git", "remote", "add", name.trim(), url.trim()])
+        }
+        SharedOp::ResolveConflict { path, with } => {
+            let file = checked_conflict_path(cwd, path)?;
+            match with {
+                // jj sees the file without markers when it next snapshots.
+                ResolveWith::Text(text) => {
+                    std::fs::write(&file, text).map_err(|e| format!("{path}: {e}"))?;
+                    jj_str(cwd, &["status"])
+                }
+                ResolveWith::Ours => jj_str(
+                    cwd,
+                    &["resolve", "--tool", ":ours", "--", &exact_file(path)],
+                ),
+                ResolveWith::Theirs => jj_str(
+                    cwd,
+                    &["resolve", "--tool", ":theirs", "--", &exact_file(path)],
+                ),
+            }
         }
         SharedOp::RemoveRemote(name) => {
             validate_remote_name(name)?;

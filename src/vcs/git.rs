@@ -60,6 +60,36 @@ struct StatusInfo {
     files: Vec<ChangedFile>,
 }
 
+/// Resolve a conflicted file and mark it resolved (`git add`, or `git rm`
+/// when the chosen side deleted it).
+fn resolve_conflict(cwd: &Path, path: &str, with: &ResolveWith) -> Result<String, String> {
+    let file = checked_conflict_path(cwd, path)?;
+    let literal = |args: &[&str]| {
+        let mut full = vec!["--literal-pathspecs"];
+        full.extend_from_slice(args);
+        git_str(cwd, &full)
+    };
+    let side = match with {
+        ResolveWith::Text(text) => {
+            std::fs::write(&file, text).map_err(|e| format!("{path}: {e}"))?;
+            return literal(&["add", "--", path]);
+        }
+        ResolveWith::Ours => ("--ours", "2"),
+        ResolveWith::Theirs => ("--theirs", "3"),
+    };
+    // The index's stages say whether that side kept the file.
+    let stages = literal(&["ls-files", "-u", "--", path])?;
+    let has_side = stages
+        .lines()
+        .any(|l| l.split_whitespace().nth(2) == Some(side.1));
+    if has_side {
+        literal(&["checkout", side.0, "--", path])?;
+        literal(&["add", "--", path])
+    } else {
+        literal(&["rm", "--quiet", "--", path])
+    }
+}
+
 fn detect_in_progress(cwd: &Path) -> Option<InProgressKind> {
     let raw = git_str(cwd, &["rev-parse", "--absolute-git-dir"]).ok()?;
     let dir = std::path::PathBuf::from(raw.trim());
@@ -1296,6 +1326,7 @@ pub fn run_shared(repo: &Repo, op: &SharedOp) -> Result<String, String> {
             validate_remote_url(url)?;
             git_str(cwd, &["remote", "add", "--", name.trim(), url.trim()])
         }
+        SharedOp::ResolveConflict { path, with } => resolve_conflict(cwd, path, with),
         SharedOp::RemoveRemote(name) => {
             validate_remote_name(name)?;
             git_str(cwd, &["remote", "remove", "--", name.trim()])
