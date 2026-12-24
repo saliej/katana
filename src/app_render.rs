@@ -368,6 +368,7 @@ impl KatanaApp {
             ),
             Overlay::AddRemote(dialog) => self.render_add_remote_overlay(dialog, window, cx),
             Overlay::Clone(dialog) => self.render_clone_overlay(dialog, window, cx),
+            Overlay::Describe(dialog) => self.render_describe_overlay(dialog, window, cx),
             Overlay::Blame(dialog) => {
                 let dialog = crate::app::BlameDialog {
                     path: dialog.path,
@@ -1211,6 +1212,73 @@ impl KatanaApp {
 }
 
 impl KatanaApp {
+    fn render_describe_overlay(
+        &mut self,
+        dialog: crate::app::DescribeDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = div()
+            .w(px(600.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(rgb(theme::BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_STRONG))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Describe change"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::PURPLE))
+                            .child(dialog.label),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("The first line is the summary. Ctrl+Enter saves; an empty description clears it."),
+            )
+            .child(ui::text_area_view(dialog.input, window, cx, None, px(220.)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        ui::pill_button("describe-cancel", "Cancel", false, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.overlay = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::pill_button("describe-save", "Save", true, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_describe(cx)),
+                        ),
+                    ),
+            );
+        modal_backdrop(panel.into_any_element())
+    }
+
     fn render_add_remote_overlay(
         &mut self,
         dialog: crate::app::AddRemoteDialog,

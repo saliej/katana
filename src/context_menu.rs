@@ -54,6 +54,8 @@ pub enum MenuAction {
     JjUntrack(String),
     /// jj: push a change under a generated `push-...` bookmark.
     JjPushChange(String),
+    /// jj: edit the description of a change.
+    JjDescribe(String),
     // Sidebar items.
     NewBranch,
     FetchRemote(String),
@@ -718,6 +720,10 @@ fn jj_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     }
 
     let id = commit.id.clone();
+    entries.push(MenuEntry::item(
+        "Describe...",
+        MenuAction::JjDescribe(id.clone()),
+    ));
     entries.push(MenuEntry::item(
         "Edit (Check Out)",
         MenuAction::JjEdit(id.clone()),

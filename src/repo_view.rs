@@ -464,6 +464,20 @@ pub enum RepoEvent {
     AddRemote(Entity<RepoView>),
     /// Open (or switch to) the repository at this path in a tab.
     OpenRepository(std::path::PathBuf),
+    /// Open the description editor of a jj change.
+    Describe {
+        tab: Entity<RepoView>,
+        /// What to describe (the change id).
+        rev: String,
+        /// The commit id, to find it again.
+        commit: String,
+        /// Short change id for the title.
+        label: String,
+        /// The description as loaded (saving it unchanged does nothing).
+        original: String,
+        /// The text to show.
+        message: String,
+    },
 }
 
 impl EventEmitter<RepoEvent> for RepoView {}
@@ -544,6 +558,9 @@ pub struct RepoView {
     pub(crate) background_fetch: bool,
     /// jj: the push remote is being resolved before a push.
     pub(crate) resolving_push: bool,
+    /// The latest Describe request (an older load that finishes late is
+    /// dropped).
+    describe_request: u64,
     pub(crate) last_auto_fetch: std::time::Instant,
     pub(crate) auto_fetch_failed: bool,
     _subscriptions: Vec<Subscription>,
@@ -637,6 +654,7 @@ impl RepoView {
             remote_tests: HashMap::new(),
             background_fetch: false,
             resolving_push: false,
+            describe_request: 0,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -1795,6 +1813,7 @@ impl RepoView {
                 self.run_op("Untrack", Op::Jj(JjOp::BookmarkUntrack(name)), false, cx)
             }
             MenuAction::JjPushChange(rev) => self.jj_push_change(rev, cx),
+            MenuAction::JjDescribe(rev) => self.request_describe(rev, cx),
         }
         cx.notify();
     }
@@ -1983,8 +2002,22 @@ impl RepoView {
         clear_message: bool,
         cx: &mut Context<Self>,
     ) {
+        self.run_op_then(label, op, clear_message, cx, |_, _, _| {});
+    }
+
+    /// [`Self::run_op`], then `then` with the operation's error (None on
+    /// success). Returns false when another operation is running (nothing
+    /// was started).
+    pub(crate) fn run_op_then(
+        &mut self,
+        label: &str,
+        op: Op,
+        clear_message: bool,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Option<String>, &mut Context<Self>) + 'static,
+    ) -> bool {
         if self.busy(cx) {
-            return;
+            return false;
         }
         // Invalidate any refresh that started before this operation so its
         // stale snapshot cannot overwrite the post-operation state.
@@ -2010,6 +2043,7 @@ impl RepoView {
                 this.operation = None;
                 this.state_seen = Some(state);
                 this.after_own_activity(cx);
+                let mut failed = None;
                 match op_result {
                     Ok(output) => {
                         if clear_message {
@@ -2039,13 +2073,16 @@ impl RepoView {
                         } else {
                             cx.notify();
                         }
+                        failed = Some(err);
                     }
                 }
+                then(this, failed, cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+        true
     }
 
     // ------------------------------------------------------------------
@@ -2102,6 +2139,92 @@ impl RepoView {
             return;
         }
         self.run_op("Describe", Op::Jj(JjOp::Describe(message)), true, cx);
+    }
+
+    /// Open the description editor for any change, filled with its
+    /// current description (loaded first: summaries are only first lines).
+    pub fn request_describe(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(commit) = self.snapshot.commits.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.describe_request += 1;
+        let request = self.describe_request;
+        let repo = self.repo.clone();
+        cx.spawn(async move |this, cx| {
+            let message = cx
+                .background_spawn({
+                    let commit = commit.clone();
+                    async move { vcs::load_commit_message(&repo, &commit) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                // A later Describe replaced this one.
+                if this.describe_request != request {
+                    return;
+                }
+                match message {
+                    Ok(message) => this.open_describe(&commit, message.trim_end().to_string(), cx),
+                    Err(err) => this.emit_toast(err, true, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_describe(&mut self, commit: &Commit, message: String, cx: &mut Context<Self>) {
+        let label = commit
+            .short_change_id()
+            .map(|c| c.chars().take(8).collect())
+            .unwrap_or_else(|| commit.short_id.clone());
+        cx.emit(RepoEvent::Describe {
+            tab: cx.entity(),
+            // By change id: the commit id goes stale as soon as the working
+            // copy is snapshotted again, and describing a stale commit id
+            // makes the change divergent. jj refuses a divergent change id.
+            rev: commit
+                .change_id
+                .clone()
+                .unwrap_or_else(|| commit.id.clone()),
+            commit: commit.id.clone(),
+            label,
+            original: message.clone(),
+            message,
+        });
+    }
+
+    /// Save a description. Returns false when nothing was started (another
+    /// operation is running), so the dialog can stay open. If jj refuses
+    /// (an immutable commit, say), the dialog reopens with the text.
+    pub fn describe_change(
+        &mut self,
+        rev: String,
+        commit: String,
+        original: String,
+        message: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // As typed: only trailing whitespace goes (jj adds the final newline).
+        let message = message.trim_end().to_string();
+        if message == original {
+            return true;
+        }
+        let op = Op::Jj(JjOp::DescribeRev {
+            rev,
+            message: message.clone(),
+        });
+        self.run_op_then("Describe", op, false, cx, move |this, failed, cx| {
+            if failed.is_some()
+                && let Some(commit) = this
+                    .snapshot
+                    .commits
+                    .iter()
+                    .find(|c| c.id == commit)
+                    .cloned()
+            {
+                this.open_describe(&commit, message, cx);
+            }
+        })
     }
 
     pub fn jj_new(&mut self, cx: &mut Context<Self>) {

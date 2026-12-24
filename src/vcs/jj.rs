@@ -689,13 +689,26 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
             if message.trim().is_empty() {
                 return Err("Description cannot be empty".to_string());
             }
-            jj_str(cwd, &["describe", "-m", message])
+            // `--message=`: text starting with `-` is not an option.
+            jj_str(cwd, &["describe", &format!("--message={message}")])
+        }
+        JjOp::DescribeRev { rev, message } => {
+            validate_rev(rev)?;
+            jj_str(
+                cwd,
+                &[
+                    "describe",
+                    "-r",
+                    rev.trim(),
+                    &format!("--message={message}"),
+                ],
+            )
         }
         JjOp::Commit(message) => {
             if message.trim().is_empty() {
                 return Err("Commit message cannot be empty".to_string());
             }
-            jj_str(cwd, &["commit", "-m", message])
+            jj_str(cwd, &["commit", &format!("--message={message}")])
         }
         JjOp::New => jj_str(cwd, &["new"]),
         JjOp::Edit(rev) => {

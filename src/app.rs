@@ -68,6 +68,17 @@ pub struct FileHistoryDialog {
     pub commits: Vec<Commit>,
 }
 
+/// Editing the description of a jj change.
+#[derive(Clone)]
+pub struct DescribeDialog {
+    pub tab: Entity<RepoView>,
+    pub rev: String,
+    pub commit: String,
+    pub label: String,
+    pub original: String,
+    pub input: Entity<Editor>,
+}
+
 #[derive(Clone)]
 pub struct AddRemoteDialog {
     pub tab: Entity<RepoView>,
@@ -96,6 +107,7 @@ pub enum Overlay {
     Confirm(ConfirmDialog),
     Clone(CloneDialog),
     AddRemote(AddRemoteDialog),
+    Describe(DescribeDialog),
     Blame(BlameDialog),
     FileHistory(FileHistoryDialog),
     CommandLog,
@@ -152,6 +164,7 @@ pub enum CmdId {
     JjSquash,
     JjUndo,
     AbandonSelected,
+    DescribeSelected,
     EditSelected,
     GoHistory,
     GoChanges,
@@ -739,6 +752,35 @@ impl KatanaApp {
             }
             RepoEvent::AddRemote(tab) => app.open_add_remote_dialog(tab.clone(), cx),
             RepoEvent::OpenRepository(path) => app.open_or_switch_to(path.clone(), cx),
+            RepoEvent::Describe {
+                tab,
+                rev,
+                commit,
+                label,
+                original,
+                message,
+            } => {
+                // Moved on while it loaded (another tab or dialog): drop it.
+                if app.overlay.is_some() || app.active_view().as_ref() != Some(tab) {
+                    return;
+                }
+                let input = cx.new(|cx| {
+                    let mut editor = Editor::new("(no description)", true, cx);
+                    editor.set_text(message.clone(), cx);
+                    editor
+                });
+                app.invalidate_overlay_request();
+                app.pending_focus = Some(input.read(cx).focus_handle.clone());
+                app.overlay = Some(Overlay::Describe(DescribeDialog {
+                    tab: tab.clone(),
+                    rev: rev.clone(),
+                    commit: commit.clone(),
+                    label: label.clone(),
+                    original: original.clone(),
+                    input,
+                }));
+                cx.notify();
+            }
             RepoEvent::Prompt(dialog) => {
                 app.invalidate_overlay_request();
                 app.pending_focus = Some(dialog.input.read(cx).focus_handle.clone());
@@ -1282,6 +1324,31 @@ impl KatanaApp {
         cx.notify();
     }
 
+    pub(crate) fn submit_describe(&mut self, cx: &mut Context<Self>) {
+        let Some(Overlay::Describe(dialog)) = self.overlay.take() else {
+            return;
+        };
+        let message = dialog.input.read(cx).text().to_string();
+        let started = dialog.tab.update(cx, |view, cx| {
+            view.describe_change(
+                dialog.rev.clone(),
+                dialog.commit.clone(),
+                dialog.original.clone(),
+                message,
+                cx,
+            )
+        });
+        if started {
+            if let Some(view) = self.active_view() {
+                self.pending_focus = Some(view.read(cx).focus_handle());
+            }
+        } else {
+            // Another operation is running: keep the text.
+            self.overlay = Some(Overlay::Describe(dialog));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn submit_add_remote(&mut self, cx: &mut Context<Self>) {
         let Some(Overlay::AddRemote(dialog)) = self.overlay.clone() else {
             return;
@@ -1753,6 +1820,14 @@ impl KatanaApp {
                 id: CmdId::EditSelected,
                 label: "Edit selected commit (checkout)".into(),
                 detail: "Make the selected commit the working copy".into(),
+                shortcut: "",
+                enabled: is_jj && has_selected,
+                context: None,
+            },
+            PaletteItem {
+                id: CmdId::DescribeSelected,
+                label: "Describe selected change...".into(),
+                detail: "Edit the description of the selected change".into(),
                 shortcut: "",
                 enabled: is_jj && has_selected,
                 context: None,
@@ -2330,6 +2405,11 @@ impl KatanaApp {
                     }
                 }
             }
+            CmdId::DescribeSelected => {
+                if let Some((view, id)) = selected_commit(&active, cx) {
+                    view.update(cx, |view, cx| view.request_describe(id, cx));
+                }
+            }
             CmdId::GoHistory => {
                 if let Some(view) = active {
                     view.update(cx, |view, cx| {
@@ -2609,6 +2689,10 @@ impl KatanaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.overlay, Some(Overlay::Describe(_))) {
+            self.submit_describe(cx);
+            return;
+        }
         if let Some(view) = self.active_view() {
             view.update(cx, |view, cx| view.commit_current(cx));
         }
@@ -2626,6 +2710,8 @@ impl KatanaApp {
             Some(Overlay::Confirm(_)) => self.accept_confirm(cx),
             Some(Overlay::Clone(_)) => self.submit_clone(cx),
             Some(Overlay::AddRemote(_)) => self.submit_add_remote(cx),
+            // Enter adds a line; Ctrl+Enter (or Save) submits.
+            Some(Overlay::Describe(_)) => {}
             Some(Overlay::Help)
             | Some(Overlay::Blame(_))
             | Some(Overlay::FileHistory(_))
@@ -2684,6 +2770,7 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,
+        Overlay::Describe(dialog) => &dialog.tab == view,
         Overlay::Confirm(dialog) => match &dialog.kind {
             ConfirmKind::DiscardFile { tab, .. }
             | ConfirmKind::RestoreJjFile { tab, .. }
