@@ -456,7 +456,7 @@ cargo run --release -- --script demo.script
 
 # Smaller builds (slower to compile):
 cargo build --profile release-lean     # same speed, about 12% smaller
-cargo build --profile release-small    # optimized for size, aborts on panic
+cargo build --profile release-small    # half the size; aborts on panic
 ```
 
 Other flags: `--control`, `--script-quit`, `-V/--version`, `-h/--help`.

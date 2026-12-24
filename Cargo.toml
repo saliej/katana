@@ -48,7 +48,8 @@ codegen-units = 1
 strip = "symbols"
 
 # Smallest binary, roughly half the size of release. Optimizes for size and
-# aborts on panic (nothing here relies on unwinding):
+# aborts on panic: where other builds recover from a panic in the gix startup
+# reader by falling back to the git CLI, this build exits instead.
 #   cargo build --profile release-small  (target/release-small/)
 [profile.release-small]
 inherits = "release-lean"
