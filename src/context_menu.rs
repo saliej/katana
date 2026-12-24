@@ -53,6 +53,59 @@ pub enum MenuAction {
     RequestClearStashes,
     ShowOperations,
     JjUndo,
+    /// Compare two revisions in place of the history.
+    Compare {
+        base: String,
+        target: String,
+        branch_point: bool,
+        label: String,
+    },
+    /// Ask for the revisions to compare, starting from this text.
+    PromptCompare(String),
+}
+
+/// "Compare with ..." for a revision, and "Compare..." to type a range.
+fn compare_entries(
+    rev: &str,
+    short: &str,
+    current_rev: &str,
+    current: &str,
+    is_current: bool,
+) -> Vec<MenuEntry> {
+    let label = format!("Compare with '{current}'");
+    vec![
+        if is_current {
+            MenuEntry::disabled(label)
+        } else {
+            MenuEntry::item(
+                label,
+                MenuAction::Compare {
+                    base: rev.to_string(),
+                    target: current_rev.to_string(),
+                    branch_point: false,
+                    label: format!("{short}..{current}"),
+                },
+            )
+        },
+        MenuEntry::item(
+            "Compare...",
+            MenuAction::PromptCompare(format!("{short}..{current_rev}")),
+        ),
+    ]
+}
+
+/// "Compare 'current' with 'name'": what `name` changed since it branched
+/// off the current branch.
+fn branch_compare_entry(name: &str, current_rev: &str, current: &str) -> MenuEntry {
+    MenuEntry::item(
+        format!("Compare with '{current}'"),
+        MenuAction::Compare {
+            base: current_rev.to_string(),
+            target: name.to_string(),
+            branch_point: true,
+            label: format!("{current}...{name}"),
+        },
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +273,8 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             entries.extend(merge_and_rebase(name));
             entries.extend([
                 MenuEntry::Separator,
+                branch_compare_entry(name, "HEAD", current),
+                MenuEntry::Separator,
                 MenuEntry::item(
                     format!("New Branch from '{name}'..."),
                     MenuAction::NewBranchAt(name.clone()),
@@ -239,6 +294,8 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             entries.extend(merge_and_rebase(name));
             entries.extend([
                 MenuEntry::Separator,
+                branch_compare_entry(name, "HEAD", current),
+                MenuEntry::Separator,
                 copy("Copy Branch Name", "branch name", name),
             ]);
             entries
@@ -247,6 +304,8 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             MenuEntry::Header(name.clone()),
             MenuEntry::item("New Change Here", MenuAction::CheckoutBranch(name.clone())),
             MenuEntry::Separator,
+            branch_compare_entry(name, "@", "@"),
+            MenuEntry::Separator,
             MenuEntry::item("Delete...", MenuAction::RequestDeleteBranch(name.clone())),
             MenuEntry::Separator,
             copy("Copy Bookmark Name", "bookmark name", name),
@@ -254,6 +313,8 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
         (SidebarItem::RemoteBranch { name, .. }, VcsKind::Jj) => vec![
             MenuEntry::Header(name.clone()),
             MenuEntry::item("New Change Here", MenuAction::CheckoutBranch(name.clone())),
+            MenuEntry::Separator,
+            branch_compare_entry(name, "@", "@"),
             MenuEntry::Separator,
             copy("Copy Bookmark Name", "bookmark name", name),
         ],
@@ -289,6 +350,11 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                     "Checkout",
                     MenuAction::CheckoutCommit(name.clone()),
                 ));
+                entries.push(MenuEntry::Separator);
+                entries.push(branch_compare_entry(name, "HEAD", current));
+                entries.push(MenuEntry::Separator);
+            } else {
+                entries.push(branch_compare_entry(name, "@", "@"));
                 entries.push(MenuEntry::Separator);
             }
             entries.push(MenuEntry::item(
@@ -470,6 +536,8 @@ fn git_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
         MenuAction::SavePatch(id.clone()),
     ));
     entries.push(MenuEntry::Separator);
+    entries.extend(compare_entries(&id, &short, "HEAD", current, is_head));
+    entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(
         "Copy Commit SHA",
         MenuAction::Copy {
@@ -581,6 +649,17 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
     entries.push(MenuEntry::item(
         "Save as Patch...",
         MenuAction::SavePatch(id.clone()),
+    ));
+    entries.push(MenuEntry::Separator);
+    // The change id follows the change through rewrites.
+    let rev = commit.change_id.clone().unwrap_or_else(|| id.clone());
+    let short: String = rev.chars().take(8).collect();
+    entries.extend(compare_entries(
+        &rev,
+        &short,
+        "@",
+        "@",
+        commit.is_working_copy,
     ));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(

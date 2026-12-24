@@ -34,6 +34,7 @@
 //!   select-file <index|path>    select a working-tree file
 //!   filter <text>               set the history filter
 //!   search [text] | search-clear  search the whole history (Enter in the filter)
+//!   compare <a..b|a...b> | compare-clear  compare two revisions
 //!   message <text>              set the commit message / description
 //!   amend <on|off>              toggle Git amend
 //!   commit | describe | jj-new | jj-squash | jj-undo | refresh
@@ -241,6 +242,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && !view.file_diff_loading
                 && !view.file_diff_checking
                 && view.search.as_ref().is_none_or(|s| !s.loading)
+                && view.compare.as_ref().is_none_or(|c| !c.loading)
                 && view
                     .settings_page
                     .as_ref()
@@ -444,6 +446,22 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
             }
             view.update(cx, |v, cx| v.start_search(cx));
             ok(json!(rest))
+        }
+        "compare" | "compare-clear" => {
+            // `compare <base..target|base...target>`; `compare-clear` ends it.
+            let Some(view) = active else {
+                return err("no active repository");
+            };
+            if cmd == "compare-clear" {
+                view.update(cx, |v, cx| v.clear_compare(cx));
+                return ok(json!("cleared"));
+            }
+            let text = unescape(rest);
+            if view.update(cx, |v, cx| v.compare_text(&text, cx)) {
+                ok(json!(rest))
+            } else {
+                err("not a comparison")
+            }
         }
         "sidebar-filter" => {
             let Some(view) = active else {
@@ -1707,6 +1725,16 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                 "operations": operations,
                 "remotes": remotes,
                 "in_progress": view.snapshot.in_progress.map(|kind| kind.name()),
+                "compare": view.compare.as_ref().map(|c| json!({
+                    "label": c.label,
+                    "loading": c.loading,
+                    "error": c.error,
+                    "base_id": c.result.as_ref().map(|r| r.base_id.clone()),
+                    "target_id": c.result.as_ref().map(|r| r.target_id.clone()),
+                    "from_id": c.result.as_ref().map(|r| r.from_id.clone()),
+                    "ids": c.result.as_ref().map(|r| r.rows[1..].iter().map(|c| c.id.clone()).collect::<Vec<_>>()),
+                    "files": c.result.as_ref().map(|r| r.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>()),
+                })),
                 "search": view.search.as_ref().map(|s| json!({
                     "text": s.text,
                     "loading": s.loading,

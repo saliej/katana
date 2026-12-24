@@ -904,6 +904,83 @@ pub fn search_history(
     }
 }
 
+/// Two revisions to compare: `base..target` (the difference between
+/// them), or `base...target` (what `target` changed since it branched off).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareSpec {
+    pub base: String,
+    pub target: String,
+    pub branch_point: bool,
+}
+
+impl CompareSpec {
+    /// Reads `base..target` or `base...target`; an empty side is `current`
+    /// (HEAD, or jj's `@`). A single revision compares it with `current`.
+    pub fn parse(text: &str, current: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let (base, target, branch_point) = if let Some((a, b)) = text.split_once("...") {
+            (a, b, true)
+        } else if let Some((a, b)) = text.split_once("..") {
+            (a, b, false)
+        } else {
+            (text, "", false)
+        };
+        let side = |s: &str| {
+            let s = s.trim();
+            if s.is_empty() {
+                current.to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        let spec = CompareSpec {
+            base: side(base),
+            target: side(target),
+            branch_point,
+        };
+        for rev in [&spec.base, &spec.target] {
+            if rev.starts_with('-') || rev.contains(['\n', '\0']) {
+                return Err(format!("`{rev}` is not a revision"));
+            }
+        }
+        if text.is_empty() {
+            return Err("Enter the revisions to compare, such as main..feature".to_string());
+        }
+        Ok(spec)
+    }
+
+    /// `base..target` or `base...target`.
+    pub fn label(&self) -> String {
+        let dots = if self.branch_point { "..." } else { ".." };
+        format!("{}{dots}{}", self.base, self.target)
+    }
+}
+
+/// The result of comparing two revisions.
+#[derive(Clone, Debug)]
+pub struct Comparison {
+    pub base_id: String,
+    pub target_id: String,
+    /// Where the diff starts: the base, or the branch point.
+    pub from_id: String,
+    /// Commits in `target` that are not in `base`, newest first (at most 600).
+    pub commits: Vec<Commit>,
+    /// The unified diff from `from_id` to `target_id`.
+    pub diff: String,
+}
+
+/// Compare two revisions: the commits between them and the combined diff.
+pub fn compare(
+    repo: &Repo,
+    spec: &CompareSpec,
+    local_branches: &HashSet<String>,
+) -> Result<Comparison, String> {
+    match repo.kind {
+        VcsKind::Git => git::compare(repo, spec, local_branches),
+        VcsKind::Jj => jj::compare(repo, spec),
+    }
+}
+
 pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     match repo.kind {
         VcsKind::Git => git::file_history(repo, path),
@@ -2061,6 +2138,26 @@ mod tests {
         assert!(parse_push_target("elsewhere/main", &remotes).is_err());
         assert!(parse_push_target("origin/", &remotes).is_err());
         assert!(parse_push_target("origin/-x", &remotes).is_err());
+    }
+
+    #[test]
+    fn parses_compare_specs() {
+        let spec = |text| CompareSpec::parse(text, "HEAD");
+        let ok = |base: &str, target: &str, branch_point| {
+            Ok(CompareSpec {
+                base: base.into(),
+                target: target.into(),
+                branch_point,
+            })
+        };
+        assert_eq!(spec("main..feature"), ok("main", "feature", false));
+        assert_eq!(spec(" main...feature "), ok("main", "feature", true));
+        assert_eq!(spec("main..."), ok("main", "HEAD", true));
+        assert_eq!(spec("..feature"), ok("HEAD", "feature", false));
+        assert_eq!(spec("v1.0"), ok("v1.0", "HEAD", false));
+        assert!(spec("").is_err());
+        assert!(spec("--output=x..main").is_err());
+        assert_eq!(spec("main...feature").unwrap().label(), "main...feature");
     }
 
     #[test]

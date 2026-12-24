@@ -6,7 +6,9 @@ use gpui::*;
 use crate::avatar::avatar;
 use crate::diff::DiffLine;
 use crate::repo_render::{graph_width, paint_graph_row, ref_badge};
-use crate::repo_view::{ChangeSide, DetailSplitDrag, FileDiff, RepoView, SplitDragGhost};
+use crate::repo_view::{
+    COMPARE_ROW, ChangeSide, DetailSplitDrag, FileDiff, RepoView, SplitDragGhost,
+};
 use crate::settings::{DetailPosition, DiffView, Settings, SplitId};
 use crate::theme;
 use crate::ui;
@@ -28,7 +30,36 @@ impl RepoView {
         let selected = self.selected_commit.clone();
 
         let show_graph = self.filter.read(cx).text().trim().is_empty()
-            || self.search.as_ref().is_some_and(|s| s.results.is_some());
+            || (self.compare.is_none()
+                && self.search.as_ref().is_some_and(|s| s.results.is_some()));
+        // What the header says about a comparison.
+        let compare_note: Option<(String, u32)> = self.compare.as_ref().map(|c| {
+            if let Some(err) = &c.error {
+                (
+                    format!(
+                        "Comparing {} failed: {}",
+                        c.label,
+                        err.lines().next().unwrap_or("")
+                    ),
+                    theme::RED,
+                )
+            } else if let Some(result) = c.result.as_ref().filter(|_| !c.loading) {
+                let n = result.commit_count();
+                let more = if n >= 600 { " (the newest 600)" } else { "" };
+                (
+                    format!(
+                        "Comparing {}: {n} commit{}{more}, {} file{}",
+                        c.label,
+                        if n == 1 { "" } else { "s" },
+                        result.files.len(),
+                        if result.files.len() == 1 { "" } else { "s" },
+                    ),
+                    theme::ACCENT_BRIGHT,
+                )
+            } else {
+                (format!("Comparing {}...", c.label), theme::TEXT_MUTED)
+            }
+        });
         // What the header says about a whole-history search.
         let search_note: Option<(String, u32)> = self.search.as_ref().map(|s| {
             if s.loading {
@@ -51,7 +82,11 @@ impl RepoView {
                 )
             }
         });
-        let filter_hint = !self.filter.read(cx).text().trim().is_empty() && self.search.is_none();
+        let filter_hint = !self.filter.read(cx).text().trim().is_empty()
+            && self.search.is_none()
+            && self.compare.is_none();
+        let comparing = compare_note.is_some();
+        let search_note = compare_note.or(search_note);
 
         let total_count = self.snapshot.commits.len();
         let visible_count = commits.len();
@@ -92,6 +127,20 @@ impl RepoView {
                         .items_center()
                         .gap(px(5.))
                         .overflow_hidden();
+                    let all_changes = commit.id == COMPARE_ROW;
+                    if all_changes {
+                        title = title.child(
+                            div()
+                                .flex_none()
+                                .px(px(4.))
+                                .rounded(px(3.))
+                                .bg(rgb(theme::ACCENT).opacity(0.22))
+                                .text_color(rgb(theme::ACCENT_BRIGHT))
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child("diff"),
+                        );
+                    }
                     if commit.is_working_copy {
                         title = title.child(
                             div()
@@ -152,6 +201,7 @@ impl RepoView {
                         .map(|cid| cid.chars().take(8).collect::<String>())
                         .unwrap_or_else(|| commit.short_id.clone());
                     let details = div()
+                        .when(all_changes, |el| el.invisible())
                         .flex_none()
                         .flex()
                         .flex_row()
@@ -326,8 +376,12 @@ impl RepoView {
                         el.child(div().text_size(px(11.5)).text_color(rgb(color)).child(note))
                             .child(
                                 ui::pill_button("search-clear", "Clear", false, false).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                        this.clear_search(cx)
+                                    cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                        if comparing {
+                                            this.clear_compare(cx)
+                                        } else {
+                                            this.clear_search(cx)
+                                        }
                                     }),
                                 ),
                             )

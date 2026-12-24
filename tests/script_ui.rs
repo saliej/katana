@@ -2603,7 +2603,11 @@ fn scripted_ui_searches_git_history() {
     // Selecting a result beyond the loaded history shows it.
     assert_eq!(tabs[7]["selected_commit"], needle.as_str());
     assert_eq!(tabs[7]["detail_message"], "Bury the needle");
-    assert_eq!(tabs[8]["selected_commit"], needle.as_str(), "kept on refresh");
+    assert_eq!(
+        tabs[8]["selected_commit"],
+        needle.as_str(),
+        "kept on refresh"
+    );
     assert!(tabs[9]["search"].is_null());
     assert_ne!(tabs[9]["selected_commit"], needle.as_str());
 }
@@ -2667,6 +2671,240 @@ fn scripted_ui_searches_jj_history() {
     }
     assert!(found(&tabs[4]).is_empty(), "terms combine");
     assert_eq!(tabs[5]["detail_message"], "Bury the needle");
-    assert_eq!(tabs[6]["selected_commit"], needle.as_str(), "kept on refresh");
+    assert_eq!(
+        tabs[6]["selected_commit"],
+        needle.as_str(),
+        "kept on refresh"
+    );
     assert!(tabs[7]["search"].is_null());
+}
+
+/// Runs a UI script and returns every response.
+fn run_ui_script(tag: &str, script: &str) -> Vec<Value> {
+    let config = temp_dir(&format!("{tag}-config"));
+    let scripts = temp_dir(&format!("{tag}-scripts"));
+    let script_path = scripts.path().join("ui.script");
+    std::fs::write(&script_path, script).unwrap();
+    let child = katana_cmd()
+        .env("KATANA_CONFIG_DIR", config.path())
+        .arg("--script")
+        .arg(&script_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana");
+    let output = wait_with_timeout(child, Duration::from_secs(60));
+    assert!(
+        output.status.success(),
+        "katana failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_lines(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn tab_states(responses: &[Value]) -> Vec<Value> {
+    responses
+        .iter()
+        .filter_map(|r| r.get("result"))
+        .filter(|r| r.get("tabs").is_some())
+        .map(|r| r["tabs"][0].clone())
+        .collect()
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {value}"))
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn git_rev(repo: &Path, rev: &str) -> String {
+    String::from_utf8_lossy(&git_cmd(repo, &["rev-parse", rev]).output().unwrap().stdout)
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn scripted_ui_compares_git_revisions() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    // main: Initial, Base, Main moves on; feature: Base, F1, F2.
+    let repo = make_git_repo("compare-git");
+    run_git(&repo, &["checkout", "-q", "--", "notes.txt"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "base.txt"]);
+    run_git(&repo, &["commit", "-qm", "Base"]);
+    run_git(&repo, &["checkout", "-qb", "feature"]);
+    for n in 1..=2 {
+        std::fs::write(repo.join("feature.txt"), format!("{n}\n")).unwrap();
+        run_git(&repo, &["add", "feature.txt"]);
+        run_git(&repo, &["commit", "-qm", &format!("F{n}")]);
+    }
+    run_git(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-qm", "Main moves on"]);
+    let base = git_rev(&repo, "main~1");
+    let f1 = git_rev(&repo, "feature~1");
+    let f2 = git_rev(&repo, "feature");
+
+    let responses = run_ui_script(
+        "compare-git",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                "compare main...feature\n",
+                "wait\n",
+                "state\n",
+                "compare main..feature\n",
+                "wait\n",
+                "state\n",
+                // A commit in the comparison shows its own changes.
+                "select-commit 1\n",
+                "wait\n",
+                "state\n",
+                // The sidebar offers the comparison with the current branch.
+                "compare-clear\n",
+                "state\n",
+                "sidebar-menu branch:feature\n",
+                "menu-run Compare with 'main'\n",
+                "wait\n",
+                "state\n",
+                // A bad revision reports the error.
+                "compare nope..main\n",
+                "wait\n",
+                "state\n",
+                "compare --output=x\n",
+                "quit\n",
+            ),
+            repo = repo.display()
+        ),
+    );
+    let failed: Vec<&Value> = responses.iter().filter(|r| r["ok"] != true).collect();
+    assert_eq!(failed.len(), 1, "only the option is refused: {responses:?}");
+    let tabs = tab_states(&responses);
+
+    // Since the branch point: the feature's commits and file only.
+    let since = &tabs[0];
+    assert_eq!(since["compare"]["label"], "main...feature");
+    assert_eq!(
+        strings(&since["compare"]["ids"]),
+        vec![f2.clone(), f1.clone()]
+    );
+    assert_eq!(since["compare"]["from_id"], base.as_str());
+    assert_eq!(strings(&since["compare"]["files"]), vec!["feature.txt"]);
+    // All Changes is selected and shows the combined diff.
+    assert_eq!(since["selected_commit"], "compare", "{}", since["compare"]);
+    assert_eq!(since["detail_files"][0]["path"], "feature.txt");
+
+    // Two dots: every difference, so main's own file shows too.
+    let between = &tabs[1];
+    assert_eq!(
+        strings(&between["compare"]["ids"]),
+        vec![f2.clone(), f1.clone()]
+    );
+    assert_eq!(
+        strings(&between["compare"]["files"]),
+        vec!["feature.txt", "main.txt"]
+    );
+
+    let commit = &tabs[2];
+    assert_eq!(commit["selected_commit"], f2.as_str());
+    assert_eq!(commit["detail_message"], "F2");
+
+    assert!(tabs[3]["compare"].is_null());
+    assert_eq!(tabs[4]["compare"]["label"], "main...feature");
+    assert_eq!(strings(&tabs[4]["compare"]["ids"]), vec![f2, f1]);
+
+    assert!(
+        tabs[5]["compare"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("nope")),
+        "{}",
+        tabs[5]["compare"]
+    );
+}
+
+#[test]
+fn scripted_ui_compares_jj_revisions() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let repo = temp_dir("compare-jj");
+    run_jj(&repo, &["git", "init", "--colocate"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Base"]);
+    run_jj(&repo, &["bookmark", "create", "base", "-r", "@-"]);
+    for n in 1..=2 {
+        std::fs::write(repo.join("feature.txt"), format!("{n}\n")).unwrap();
+        run_jj(&repo, &["commit", "-m", &format!("F{n}")]);
+    }
+    run_jj(&repo, &["bookmark", "create", "feature", "-r", "@-"]);
+    run_jj(&repo, &["new", "base"]);
+    std::fs::write(repo.join("other.txt"), "other\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Elsewhere"]);
+    let ids = |revset: &str| -> Vec<String> {
+        let out = Command::new("jj")
+            .current_dir(&repo)
+            .env("JJ_CONFIG", empty_config_path())
+            .args([
+                "log",
+                "--no-graph",
+                "-r",
+                revset,
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let feature = ids("base..feature");
+    let base = ids("base").remove(0);
+
+    let responses = run_ui_script(
+        "compare-jj",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                "compare @...feature\n",
+                "wait\n",
+                "state\n",
+                "compare-clear\n",
+                "sidebar-menu branch:feature\n",
+                "menu-run Compare with '@'\n",
+                "wait\n",
+                "state\n",
+                "quit\n",
+            ),
+            repo = repo.display()
+        ),
+    );
+    assert!(
+        responses.iter().all(|r| r["ok"] == true),
+        "every command should succeed: {responses:?}"
+    );
+    let tabs = tab_states(&responses);
+    for tab in &tabs[..2] {
+        assert_eq!(
+            strings(&tab["compare"]["ids"]),
+            feature,
+            "{}",
+            tab["compare"]
+        );
+        assert_eq!(tab["compare"]["from_id"], base.as_str());
+        assert_eq!(strings(&tab["compare"]["files"]), vec!["feature.txt"]);
+        assert_eq!(tab["selected_commit"], "compare");
+    }
+    assert_eq!(tabs[1]["compare"]["label"], "@...feature");
 }

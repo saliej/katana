@@ -420,6 +420,9 @@ pub enum PromptKind {
         tab: Entity<RepoView>,
         branch: String,
     },
+    Compare {
+        tab: Entity<RepoView>,
+    },
     Init {
         vcs: VcsKind,
     },
@@ -525,6 +528,8 @@ pub struct RepoView {
     pub(crate) background_fetch: bool,
     /// A search of the whole history (Enter in the filter box).
     pub(crate) search: Option<HistorySearch>,
+    /// A comparison of two revisions, shown in place of the history.
+    pub(crate) compare: Option<CompareState>,
     pub(crate) last_auto_fetch: std::time::Instant,
     pub(crate) auto_fetch_failed: bool,
     _subscriptions: Vec<Subscription>,
@@ -539,6 +544,41 @@ pub(crate) struct HistorySearch {
     pub error: Option<String>,
     request: u64,
     graph: Rc<Vec<GraphRow>>,
+}
+
+/// The id of the comparison's first row, which shows all its changes.
+pub(crate) const COMPARE_ROW: &str = "compare";
+
+/// Two revisions being compared.
+pub(crate) struct CompareState {
+    pub spec: vcs::CompareSpec,
+    /// How the revisions are shown (`main...feature`).
+    pub label: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub result: Option<CompareResult>,
+    request: u64,
+    /// What was selected before, to go back to.
+    previous_selection: Option<String>,
+    /// Not loaded yet: select All Changes when it is.
+    fresh: bool,
+}
+
+pub(crate) struct CompareResult {
+    pub base_id: String,
+    pub target_id: String,
+    pub from_id: String,
+    /// The All Changes row, then the commits.
+    pub rows: Rc<Vec<Commit>>,
+    graph: Rc<Vec<GraphRow>>,
+    pub lines: Rc<Vec<DiffLine>>,
+    pub files: Rc<Vec<DiffFile>>,
+}
+
+impl CompareResult {
+    pub fn commit_count(&self) -> usize {
+        self.rows.len() - 1
+    }
 }
 
 /// The diff saved in a stash, split into files like a commit's.
@@ -638,6 +678,7 @@ impl RepoView {
             remote_tests: HashMap::new(),
             background_fetch: false,
             search: None,
+            compare: None,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -958,7 +999,13 @@ impl RepoView {
             self.run_search(cx);
         }
 
-        // A search result outside the loaded history stays selected.
+        // A comparison follows the revisions it names.
+        if previous_history != history_fingerprint(&self.snapshot)
+            && self.compare.as_ref().is_some_and(|c| !c.loading)
+        {
+            self.run_compare(cx);
+        }
+        // Rows outside the loaded history (comparison, search) stay selected.
         let resolved_selection = if self
             .selected_commit
             .as_deref()
@@ -1040,6 +1087,22 @@ impl RepoView {
     }
 
     pub(crate) fn recompute_filter(&mut self, cx: &App) {
+        // A comparison shows its commits, narrowed by the filter.
+        if let Some(result) = self.compare.as_ref().and_then(|c| c.result.as_ref()) {
+            let needle = self.filter.read(cx).text().trim().to_lowercase();
+            let indices: Vec<usize> = (0..result.rows.len())
+                .filter(|&ix| ix == 0 || result.rows[ix].matches(&needle))
+                .collect();
+            self.visible_commits =
+                Rc::new(indices.iter().map(|&ix| result.rows[ix].clone()).collect());
+            self.visible_graph = Rc::new(
+                indices
+                    .iter()
+                    .filter_map(|&ix| result.graph.get(ix).cloned())
+                    .collect(),
+            );
+            return;
+        }
         // A whole-history search shows its results instead.
         if let Some(search) = self.search.as_ref()
             && let Some(results) = search.results.clone()
@@ -1092,10 +1155,179 @@ impl RepoView {
                     .and_then(|s| s.results.as_ref())
                     .and_then(|results| results.iter().find(|c| c.id == id))
             })
+            .or_else(|| {
+                self.compare
+                    .as_ref()
+                    .and_then(|c| c.result.as_ref())
+                    .and_then(|r| r.rows.iter().find(|c| c.id == id))
+            })
+    }
+
+    /// The revision that stands for the current state: HEAD, or jj's `@`.
+    pub(crate) fn current_rev(&self) -> &'static str {
+        match self.repo.kind {
+            VcsKind::Git => "HEAD",
+            VcsKind::Jj => "@",
+        }
+    }
+
+    /// Compare two revisions, typed as `base..target` or `base...target`.
+    /// False (with a toast) when the text does not parse.
+    pub fn compare_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        match vcs::CompareSpec::parse(text, self.current_rev()) {
+            Ok(spec) => {
+                let label = spec.label();
+                self.start_compare(spec, label, cx);
+                true
+            }
+            Err(err) => {
+                self.emit_toast(err, true, cx);
+                false
+            }
+        }
+    }
+
+    /// Show the commits and combined changes between two revisions in
+    /// place of the history.
+    pub fn start_compare(&mut self, spec: vcs::CompareSpec, label: String, cx: &mut Context<Self>) {
+        // The search text would narrow the comparison: drop both.
+        if self.search.take().is_some() {
+            self.filter.update(cx, |ed, cx| ed.set_text("", cx));
+        }
+        self.section = Section::History;
+        let request = self.compare.as_ref().map_or(0, |c| c.request) + 1;
+        let previous_selection = match self.compare.take() {
+            Some(previous) => previous.previous_selection,
+            None => self.selected_commit.clone(),
+        };
+        self.compare = Some(CompareState {
+            spec: spec.clone(),
+            label,
+            loading: true,
+            error: None,
+            result: None,
+            request,
+            previous_selection,
+            fresh: true,
+        });
+        self.recompute_filter(cx);
+        self.run_compare(cx);
+        cx.notify();
+    }
+
+    /// (Re)load the comparison; a reload keeps showing the old result.
+    fn run_compare(&mut self, cx: &mut Context<Self>) {
+        let Some(compare) = self.compare.as_mut() else {
+            return;
+        };
+        compare.request += 1;
+        compare.loading = true;
+        let request = compare.request;
+        let spec = compare.spec.clone();
+        let label = compare.label.clone();
+        let repo = self.repo.clone();
+        let locals: HashSet<String> = self
+            .snapshot
+            .branches
+            .iter()
+            .filter(|b| !b.is_remote)
+            .map(|b| b.name.clone())
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut comparison = vcs::compare(&repo, &spec, &locals)?;
+                    let lines = diff::parse_diff(&comparison.diff);
+                    let files = diff::split_files(&lines);
+                    let all = Commit {
+                        id: COMPARE_ROW.to_string(),
+                        short_id: String::new(),
+                        change_id: None,
+                        parents: comparison
+                            .commits
+                            .first()
+                            .map(|c| vec![c.id.clone()])
+                            .unwrap_or_default(),
+                        author: String::new(),
+                        author_email: String::new(),
+                        date: String::new(),
+                        summary: format!("All changes in {label}"),
+                        refs: Vec::new(),
+                        is_working_copy: false,
+                        conflicted: false,
+                    };
+                    let mut rows = vec![all];
+                    rows.extend(std::mem::take(&mut comparison.commits));
+                    let graph = diff::compute_subset_graph(&rows);
+                    Ok::<_, String>((comparison, rows, graph, lines, files))
+                })
+                .await
+                .map(|(comparison, rows, graph, lines, files)| CompareResult {
+                    base_id: comparison.base_id,
+                    target_id: comparison.target_id,
+                    from_id: comparison.from_id,
+                    rows: Rc::new(rows),
+                    graph: Rc::new(graph),
+                    lines: Rc::new(lines),
+                    files: Rc::new(files),
+                });
+            this.update(cx, |this, cx| {
+                let Some(compare) = this.compare.as_mut().filter(|c| c.request == request) else {
+                    return;
+                };
+                compare.loading = false;
+                let fresh = std::mem::take(&mut compare.fresh);
+                match result {
+                    Ok(result) => {
+                        compare.result = Some(result);
+                        compare.error = None;
+                    }
+                    Err(err) => {
+                        compare.result = None;
+                        compare.error = Some(err);
+                    }
+                }
+                this.recompute_filter(cx);
+                // Open on All Changes; keep a commit the user picked.
+                let keep = !fresh
+                    && this.selected_commit.as_deref().is_some_and(|id| {
+                        id != COMPARE_ROW && this.visible_commits.iter().any(|c| c.id == id)
+                    });
+                if this.compare.as_ref().is_some_and(|c| c.result.is_some()) {
+                    if keep {
+                        this.load_commit_detail(cx);
+                    } else {
+                        this.selected_commit = None;
+                        this.select_commit(COMPARE_ROW.to_string(), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn clear_compare(&mut self, cx: &mut Context<Self>) {
+        let Some(compare) = self.compare.take() else {
+            return;
+        };
+        self.recompute_filter(cx);
+        let selection = compare
+            .previous_selection
+            .filter(|id| self.find_commit(id).is_some())
+            .or_else(|| self.snapshot.commits.first().map(|c| c.id.clone()));
+        self.selected_commit = None;
+        self.commit_detail = None;
+        if let Some(id) = selection {
+            self.select_commit(id, cx);
+        }
+        cx.notify();
     }
 
     /// Search the whole history for the filter box's text (Enter).
     pub fn start_search(&mut self, cx: &mut Context<Self>) {
+        self.clear_compare(cx);
         let text = self.filter.read(cx).text().trim().to_string();
         if vcs::HistoryQuery::parse(&text).is_none() {
             self.search = None;
@@ -1213,6 +1445,21 @@ impl RepoView {
         self.ensure_commit_files(cx);
         self.detail_request += 1;
         let request_id = self.detail_request;
+        // A comparison's All Changes row: its diff is already loaded.
+        if self.selected_commit.as_deref() == Some(COMPARE_ROW) {
+            self.detail_loading = false;
+            self.commit_detail = self.compare.as_ref().and_then(|c| {
+                let r = c.result.as_ref()?;
+                Some(CommitDetail {
+                    commit_id: COMPARE_ROW.to_string(),
+                    message: r.rows[0].summary.clone(),
+                    body_markdown: Rc::new(Vec::new()),
+                    lines: r.lines.clone(),
+                    files: r.files.clone(),
+                })
+            });
+            return;
+        }
         let Some(commit_id) = self.selected_commit.clone() else {
             self.commit_detail = None;
             self.detail_loading = false;
@@ -1646,7 +1893,7 @@ impl RepoView {
         if !self.loaded || cx.global::<Settings>().detail_tab != DetailTab::Files {
             return;
         }
-        let Some(commit_id) = self.selected_commit.clone() else {
+        let Some(commit_id) = self.selected_commit.clone().filter(|id| id != COMPARE_ROW) else {
             self.commit_files = None;
             return;
         };
@@ -1788,6 +2035,9 @@ impl RepoView {
             return;
         };
         self.select_commit(id.clone(), cx);
+        if id == COMPARE_ROW {
+            return;
+        }
         if !self.loaded {
             return;
         }
@@ -1901,6 +2151,21 @@ impl RepoView {
             MenuAction::CherryPick(rev) => self.cherry_pick(rev, cx),
             MenuAction::Revert(rev) => self.revert_commit(rev, cx),
             MenuAction::SavePatch(rev) => self.prompt_save_patch(rev, cx),
+            MenuAction::Compare {
+                base,
+                target,
+                branch_point,
+                label,
+            } => self.start_compare(
+                vcs::CompareSpec {
+                    base,
+                    target,
+                    branch_point,
+                },
+                label,
+                cx,
+            ),
+            MenuAction::PromptCompare(text) => self.prompt_compare(text, cx),
             MenuAction::JjEdit(rev) => self.jj_edit(rev, cx),
             MenuAction::JjNewChild(rev) => self.new_child_commit(rev, cx),
             MenuAction::JjDuplicate(rev) => self.duplicate_commit(rev, cx),
@@ -2595,6 +2860,24 @@ impl RepoView {
             confirm_label: "Create tag".to_string(),
             input,
             kind: PromptKind::NewTag { tab, rev },
+        }));
+    }
+
+    pub fn prompt_compare(&mut self, text: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new("main...feature", false, cx);
+            editor.set_text(text, cx);
+            editor
+        });
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Compare".to_string(),
+            description: "Two revisions: base..target for every difference between them, \
+                          base...target for what the target changed since it branched off."
+                .to_string(),
+            confirm_label: "Compare".to_string(),
+            input,
+            kind: PromptKind::Compare { tab },
         }));
     }
 

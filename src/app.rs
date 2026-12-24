@@ -168,6 +168,7 @@ pub enum CmdId {
     BranchAt,
     TagAt,
     SavePatch,
+    Compare,
     StashApply,
     StashClear,
     DuplicateCommit,
@@ -225,7 +226,9 @@ impl PaletteCategory {
             NewBranch | NewBookmark | BranchAt | TagAt | CheckoutDetached | MergeCommit
             | RebaseOnto | CheckoutBranchAt(_) => PaletteCategory::Branches,
             GoHistory | GoChanges | GoStashes | GoRemotes | GoSettings | DockDetailsRight
-            | DockDetailsBottom | CommandLog | Blame | FileHistory | Help => PaletteCategory::Views,
+            | DockDetailsBottom | CommandLog | Blame | FileHistory | Help | Compare => {
+                PaletteCategory::Views
+            }
             OpenRepo | Clone | InitGit | InitJj | CloseTab | NextTab | PrevTab | SwitchTab(_)
             | Quit => PaletteCategory::Repos,
             _ => PaletteCategory::Git,
@@ -1007,6 +1010,11 @@ impl KatanaApp {
                 let started = tab.update(cx, |view, cx| view.push_set_upstream(&value, branch, cx));
                 if !started {
                     // Keep the dialog so the target can be corrected.
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
+            PromptKind::Compare { tab } => {
+                if !tab.update(cx, |view, cx| view.compare_text(&value, cx)) {
                     self.overlay = Some(Overlay::Prompt(reopen));
                 }
             }
@@ -1865,6 +1873,14 @@ impl KatanaApp {
                 context: None,
             },
             PaletteItem {
+                id: CmdId::Compare,
+                label: "Compare revisions…".into(),
+                detail: "Show the commits and changes between two revisions".into(),
+                shortcut: "",
+                enabled: has_tab,
+                context: None,
+            },
+            PaletteItem {
                 id: CmdId::CherryPick,
                 label: "Cherry-pick selected commit".into(),
                 detail: "Apply the selected commit on top of HEAD".into(),
@@ -2385,6 +2401,25 @@ impl KatanaApp {
                     view.update(cx, |view, cx| view.prompt_new_tag(id, cx));
                 }
             }
+            CmdId::Compare => {
+                if let Some(view) = active {
+                    view.update(cx, |view, cx| {
+                        // Start from the selected commit.
+                        let text = view
+                            .selected_commit
+                            .as_deref()
+                            .filter(|id| *id != crate::repo_view::COMPARE_ROW)
+                            .and_then(|id| view.find_commit(id))
+                            .map(|c| {
+                                let rev = c.change_id.as_deref().unwrap_or(&c.id);
+                                let short: String = rev.chars().take(8).collect();
+                                format!("{short}..{}", view.current_rev())
+                            })
+                            .unwrap_or_default();
+                        view.prompt_compare(text, cx)
+                    });
+                }
+            }
             CmdId::SavePatch => {
                 if let Some((view, id)) = selected_commit(&active, cx) {
                     view.update(cx, |view, cx| view.prompt_save_patch(id, cx));
@@ -2612,7 +2647,8 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::BranchAt { tab, .. }
             | PromptKind::NewTag { tab, .. }
             | PromptKind::SavePatch { tab, .. }
-            | PromptKind::PushUpstream { tab, .. } => tab == view,
+            | PromptKind::PushUpstream { tab, .. }
+            | PromptKind::Compare { tab } => tab == view,
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,
@@ -2642,7 +2678,11 @@ fn selected_commit(
     cx: &App,
 ) -> Option<(Entity<RepoView>, String)> {
     let view = active.as_ref()?;
-    let id = view.read(cx).selected_commit.clone()?;
+    let id = view
+        .read(cx)
+        .selected_commit
+        .clone()
+        .filter(|id| id != crate::repo_view::COMPARE_ROW)?;
     Some((view.clone(), id))
 }
 
