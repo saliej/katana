@@ -39,5 +39,21 @@ opt-level = 2
 opt-level = 3
 lto = "thin"
 
+# Same speed as release, smaller and slower to build:
+#   cargo build --profile release-lean   (target/release-lean/)
+[profile.release-lean]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Smallest binary, roughly half the size of release. Optimizes for size and
+# aborts on panic (nothing here relies on unwinding):
+#   cargo build --profile release-small  (target/release-small/)
+[profile.release-small]
+inherits = "release-lean"
+opt-level = "s"
+panic = "abort"
+
 [build-dependencies]
 embed-resource = "3"
