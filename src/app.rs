@@ -1129,6 +1129,19 @@ impl KatanaApp {
                     self.overlay = Some(Overlay::Prompt(reopen));
                 }
             }
+            PromptKind::RenameBranch { tab, old } => {
+                let started = tab.update(cx, |view, cx| view.rename_branch(old, value.clone(), cx));
+                if !started {
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
+            PromptKind::SetUpstream { tab, branch } => {
+                let started =
+                    tab.update(cx, |view, cx| view.set_upstream(branch, value.clone(), cx));
+                if !started {
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
             PromptKind::PushUpstream { tab, branch } => {
                 let started = tab.update(cx, |view, cx| view.push_set_upstream(&value, branch, cx));
                 if !started {
@@ -1297,6 +1310,13 @@ impl KatanaApp {
             }
             ConfirmKind::JjOpRevert { tab, id } => {
                 tab.update(cx, |view, cx| view.jj_op_revert(id, cx));
+            }
+            ConfirmKind::DeleteRemoteBranch {
+                tab,
+                remote,
+                branch,
+            } => {
+                tab.update(cx, |view, cx| view.delete_remote_branch(remote, branch, cx));
             }
             ConfirmKind::CloseRepo { tab } => {
                 if let Some(index) = self.tabs.iter().position(|t| t.view == tab) {
@@ -2857,7 +2877,9 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::MoveBookmark { tab, .. }
             | PromptKind::RenameBookmark { tab, .. }
             | PromptKind::JjRebase { tab, .. }
-            | PromptKind::SquashInto { tab, .. } => tab == view,
+            | PromptKind::SquashInto { tab, .. }
+            | PromptKind::RenameBranch { tab, .. }
+            | PromptKind::SetUpstream { tab, .. } => tab == view,
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,
@@ -2880,6 +2902,7 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | ConfirmKind::ResetSubmodule { tab, .. }
             | ConfirmKind::JjOpRestore { tab, .. }
             | ConfirmKind::JjOpRevert { tab, .. }
+            | ConfirmKind::DeleteRemoteBranch { tab, .. }
             | ConfirmKind::CloseRepo { tab } => tab == view,
             ConfirmKind::Quit => false,
         },

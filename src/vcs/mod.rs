@@ -472,6 +472,8 @@ pub struct RepoSnapshot {
     pub staged_stats: std::collections::HashMap<String, LineStats>,
     /// ... and in the working tree (Git; jj leaves both empty).
     pub unstaged_stats: std::collections::HashMap<String, LineStats>,
+    /// Git: each local branch's upstream (`origin/main`), when it has one.
+    pub upstreams: std::collections::HashMap<String, String>,
 }
 
 /// Lines added and removed by a change; `None` counts mean binary.
@@ -569,6 +571,20 @@ pub enum GitOp {
     Fetch,
     Pull,
     Push,
+    RenameBranch {
+        old: String,
+        new: String,
+    },
+    /// Track `upstream` (`origin/main`) from `branch`, or stop (None).
+    SetUpstream {
+        branch: String,
+        upstream: Option<String>,
+    },
+    /// Delete `branch` on `remote` (`git push <remote> --delete`).
+    DeleteRemoteBranch {
+        remote: String,
+        branch: String,
+    },
     /// Push `local` to `remote_branch` on `remote` and track it there.
     PushSetUpstream {
         remote: String,

@@ -376,6 +376,11 @@ pub enum ConfirmKind {
     AbortOperation {
         tab: Entity<RepoView>,
     },
+    DeleteRemoteBranch {
+        tab: Entity<RepoView>,
+        remote: String,
+        branch: String,
+    },
     /// Unstage a submodule and check out its recorded commit.
     ResetSubmodule {
         tab: Entity<RepoView>,
@@ -429,6 +434,14 @@ pub enum PromptKind {
         rev: String,
     },
     PushUpstream {
+        tab: Entity<RepoView>,
+        branch: String,
+    },
+    RenameBranch {
+        tab: Entity<RepoView>,
+        old: String,
+    },
+    SetUpstream {
         tab: Entity<RepoView>,
         branch: String,
     },
@@ -1751,6 +1764,12 @@ impl RepoView {
                 uninitialized_submodules: self.snapshot.submodules.iter().any(|s| !s.initialized()),
                 branches: &self.snapshot.branches,
                 working_copy: self.jj_working_copy_changes(),
+                upstream: match &row.item {
+                    SidebarItem::LocalBranch { name, .. } => {
+                        self.snapshot.upstreams.get(name).map(String::as_str)
+                    }
+                    _ => None,
+                },
             },
         );
         if entries.is_empty() {
@@ -1847,6 +1866,22 @@ impl RepoView {
             MenuAction::JjChooseFiles(rev) => self.request_choose_files(rev, cx),
             MenuAction::JjAbsorb(rev) => {
                 self.run_op("Absorb", Op::Jj(JjOp::Absorb(rev)), false, cx);
+            }
+            MenuAction::RenameBranch(name) => self.prompt_rename_branch(name, cx),
+            MenuAction::SetUpstream(name) => self.prompt_set_upstream(name, cx),
+            MenuAction::UnsetUpstream(name) => {
+                self.run_op(
+                    "Unset upstream",
+                    Op::Git(GitOp::SetUpstream {
+                        branch: name,
+                        upstream: None,
+                    }),
+                    false,
+                    cx,
+                );
+            }
+            MenuAction::RequestDeleteRemoteBranch(name) => {
+                self.request_delete_remote_branch(name, cx)
             }
         }
         cx.notify();
@@ -3374,6 +3409,184 @@ impl RepoView {
                 false
             }
         }
+    }
+
+    fn prompt_rename_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new(name.clone(), false, cx);
+            editor.set_text(name.clone(), cx);
+            editor
+        });
+        let description = match self.snapshot.upstreams.get(&name) {
+            Some(upstream) => format!(
+                "The new name for `{name}`. Its upstream `{upstream}` keeps its name: push the new branch (and delete the old one on the remote) to rename it there."
+            ),
+            None => format!("The new name for `{name}`:"),
+        };
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: format!("Rename '{name}'"),
+            description,
+            confirm_label: "Rename".to_string(),
+            input,
+            kind: PromptKind::RenameBranch { tab, old: name },
+        }));
+    }
+
+    pub fn rename_branch(&mut self, old: String, new: String, cx: &mut Context<Self>) -> bool {
+        let new = new.trim().to_string();
+        if new.is_empty() || new == old {
+            self.emit_toast("Enter a new name".to_string(), true, cx);
+            return false;
+        }
+        if self
+            .snapshot
+            .branches
+            .iter()
+            .any(|b| !b.is_remote && b.name == new)
+        {
+            self.emit_toast(format!("A branch `{new}` already exists"), true, cx);
+            return false;
+        }
+        // Names that read as a remote branch or match a tag make refs
+        // ambiguous (git then prefixes heads/ and remotes/ everywhere).
+        let remote_like = self
+            .snapshot
+            .remotes
+            .iter()
+            .any(|r| new.starts_with(&format!("{}/", r.name)));
+        if remote_like
+            || self
+                .snapshot
+                .branches
+                .iter()
+                .any(|b| b.is_remote && b.name == new)
+            || self.snapshot.tags.contains(&new)
+        {
+            self.emit_toast(
+                format!(
+                    "`{new}` would be ambiguous with a remote branch or tag: pick another name"
+                ),
+                true,
+                cx,
+            );
+            return false;
+        }
+        if let Err(err) = vcs::validate_ref_name(&new) {
+            self.emit_toast(err, true, cx);
+            return false;
+        }
+        if self.busy(cx) {
+            return false;
+        }
+        self.sidebar_selected = Some(format!("branch:{new}"));
+        self.run_op(
+            "Rename branch",
+            Op::Git(GitOp::RenameBranch { old, new }),
+            false,
+            cx,
+        );
+        true
+    }
+
+    fn prompt_set_upstream(&mut self, branch: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        // The current upstream, else the same name on origin (or the
+        // first remote).
+        let guess = self
+            .snapshot
+            .upstreams
+            .get(&branch)
+            .cloned()
+            .unwrap_or_else(|| {
+                let remote = self
+                    .snapshot
+                    .remotes
+                    .iter()
+                    .find(|r| r.name == "origin")
+                    .or_else(|| self.snapshot.remotes.first())
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| "origin".to_string());
+                format!("{remote}/{branch}")
+            });
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new("remote/branch", false, cx);
+            editor.set_text(guess.clone(), cx);
+            editor
+        });
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: format!("Upstream of '{branch}'"),
+            description: "The remote branch it pulls from and pushes to (it must exist; fetch first, or push to create it):".to_string(),
+            confirm_label: "Set Upstream".to_string(),
+            input,
+            kind: PromptKind::SetUpstream { tab, branch },
+        }));
+    }
+
+    pub fn set_upstream(
+        &mut self,
+        branch: String,
+        upstream: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let upstream = upstream.trim().to_string();
+        let exists = self
+            .snapshot
+            .branches
+            .iter()
+            .any(|b| b.name == upstream && b.name != branch);
+        if !exists {
+            self.emit_toast(
+                format!("There is no branch `{upstream}`: fetch, or push the branch to create it"),
+                true,
+                cx,
+            );
+            return false;
+        }
+        if self.busy(cx) {
+            return false;
+        }
+        self.run_op(
+            "Set upstream",
+            Op::Git(GitOp::SetUpstream {
+                branch,
+                upstream: Some(upstream),
+            }),
+            false,
+            cx,
+        );
+        true
+    }
+
+    fn request_delete_remote_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        let remotes: Vec<&str> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        let Ok((remote, branch)) = vcs::parse_push_target(&name, &remotes) else {
+            self.emit_toast(format!("`{name}` is not on a known remote"), true, cx);
+            return;
+        };
+        let tab = cx.entity();
+        cx.emit(RepoEvent::Confirm(ConfirmDialog {
+            title: "Delete remote branch".to_string(),
+            message: format!(
+                "Delete `{branch}` on {remote} for everyone? Local branches are kept; anyone else using it loses it at their next fetch."
+            ),
+            confirm_label: "Delete".to_string(),
+            kind: ConfirmKind::DeleteRemoteBranch { tab, remote, branch },
+        }));
+    }
+
+    pub fn delete_remote_branch(&mut self, remote: String, branch: String, cx: &mut Context<Self>) {
+        self.run_op(
+            "Delete remote branch",
+            Op::Git(GitOp::DeleteRemoteBranch { remote, branch }),
+            false,
+            cx,
+        );
     }
 
     /// Open the submodule at `path` in its own tab (or switch to it).

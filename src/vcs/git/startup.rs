@@ -24,6 +24,7 @@ pub(super) fn read(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData> 
         );
         Ok((raw, branches, tags, status))
     })?;
+    let upstreams = upstreams(&repo, &branches);
     Ok(SnapshotData {
         raw,
         status,
@@ -33,7 +34,41 @@ pub(super) fn read(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData> 
         remotes: remotes(&repo)?,
         stashes: stashes(&repo)?,
         problems: Vec::new(),
+        upstreams,
     })
+}
+
+/// Each local branch's upstream (as `git branch --format=%(upstream:short)`
+/// gives it: `origin/main`, or the branch name for a local upstream).
+fn upstreams(repo: &Repository, branches: &[Branch]) -> HashMap<String, String> {
+    let config = repo.config_snapshot();
+    branches
+        .iter()
+        .filter(|b| !b.is_remote)
+        .filter_map(|b| {
+            // A local upstream (`branch.<b>.remote = .`): gix resolves no
+            // remote-tracking ref for it, git names the branch.
+            if config
+                .string(format!("branch.{}.remote", b.name).as_str())
+                .is_some_and(|r| r.as_slice() == b".")
+            {
+                let merge = config.string(format!("branch.{}.merge", b.name).as_str())?;
+                let merge = merge.to_string();
+                return Some((
+                    b.name.clone(),
+                    merge
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(&merge)
+                        .to_string(),
+                ));
+            }
+            let full = gix::refs::FullName::try_from(format!("refs/heads/{}", b.name)).ok()?;
+            let upstream = repo
+                .branch_remote_tracking_ref_name(full.as_ref(), Direction::Fetch)?
+                .ok()?;
+            Some((b.name.clone(), upstream.shorten().to_string()))
+        })
+        .collect()
 }
 
 fn history(
@@ -68,7 +103,13 @@ fn history(
             let remote = full.starts_with("refs/remotes/");
             let current = head.referent_name() == Some(reference.name());
             let symbolic = reference.try_id().is_none();
-            let commit = reference.peel_to_commit()?;
+            // A remote's HEAD can be left pointing at a deleted branch: git
+            // ignores it, so skip it rather than fail the whole load.
+            let commit = match reference.peel_to_commit() {
+                Ok(commit) => commit,
+                Err(_) if remote && symbolic => continue,
+                Err(err) => return Err(err.into()),
+            };
             id = commit.id;
             label = name.to_owned();
             if current {
@@ -673,6 +714,12 @@ mod tests {
         );
         assert_eq!(native.status.branch, cli.status.branch);
         assert_eq!(native.tags, cli.tags, "{}: tags", dir.display());
+        assert_eq!(
+            native.upstreams,
+            cli.upstreams,
+            "{}: upstreams",
+            dir.display()
+        );
         let names = |b: &[Branch]| {
             b.iter()
                 .map(|b| (b.name.clone(), b.is_current, b.is_remote))
@@ -779,5 +826,36 @@ mod tests {
         assert_eq!(subject(b"\n\n  \nFirst\nsecond  \n\nbody"), "First second");
         assert_eq!(subject(b"Trailing\t \r\n"), "Trailing");
         assert_eq!(subject(b""), "");
+    }
+
+    #[test]
+    fn upstreams_match_git_for_local_upstreams_and_dangling_remote_heads() {
+        let dir = init("upstreams");
+        let git = |args: &[&str]| git(&dir, args);
+        git(&["commit", "--allow-empty", "-qm", "Base"]);
+        git(&["branch", "topic"]);
+        // A local upstream (remote ".").
+        git(&["branch", "--set-upstream-to=main", "topic"]);
+        // A remote-tracking upstream, and a remote HEAD left dangling (its
+        // branch deleted).
+        git(&["remote", "add", "origin", "https://example.org/x.git"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["config", "branch.main.remote", "origin"]);
+        git(&["config", "branch.main.merge", "refs/heads/main"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/gone",
+        ]);
+        let native = read(&dir, &|_| {}).expect("a dangling remote HEAD does not fail the load");
+        assert_eq!(
+            native.upstreams.get("topic").map(String::as_str),
+            Some("main")
+        );
+        assert_eq!(
+            native.upstreams.get("main").map(String::as_str),
+            Some("origin/main")
+        );
+        assert_parity(&dir);
     }
 }

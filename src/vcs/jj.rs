@@ -398,6 +398,7 @@ pub fn load(repo: &Repo) -> Result<RepoSnapshot, String> {
         in_progress: None,
         staged_stats: Default::default(),
         unstaged_stats: Default::default(),
+        upstreams: Default::default(),
     })
 }
 

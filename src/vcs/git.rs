@@ -590,8 +590,11 @@ fn parse_remotes(raw: &str) -> Vec<RemoteInfo> {
     remotes
 }
 
-fn load_branches(cwd: &Path) -> Result<Vec<Branch>, String> {
+/// Local and remote branches, and each local branch's upstream
+/// (`origin/main`), when it has one.
+fn load_branches(cwd: &Path) -> Result<(Vec<Branch>, HashMap<String, String>), String> {
     let mut branches = Vec::new();
+    let mut upstreams = HashMap::new();
     let format = "%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(subject)\t%(upstream:short)\t%(symref)\t%(refname)";
     {
         let raw = git_str(cwd, &["branch", &format!("--format={format}")])?;
@@ -600,6 +603,9 @@ fn load_branches(cwd: &Path) -> Result<Vec<Branch>, String> {
             // A detached HEAD is listed as "(HEAD detached at ...)": no branch.
             if fields.len() < 4 || !fields.get(6).is_some_and(|r| r.starts_with("refs/heads/")) {
                 continue;
+            }
+            if let Some(upstream) = fields.get(4).filter(|u| !u.is_empty()) {
+                upstreams.insert(fields[0].to_string(), upstream.to_string());
             }
             branches.push(Branch {
                 name: fields[0].to_string(),
@@ -637,7 +643,7 @@ fn load_branches(cwd: &Path) -> Result<Vec<Branch>, String> {
             });
         }
     }
-    Ok(branches)
+    Ok((branches, upstreams))
 }
 
 fn load_tags(cwd: &Path) -> Result<Vec<String>, String> {
@@ -691,6 +697,8 @@ struct SnapshotData {
     stashes: Vec<Stash>,
     remotes: Vec<RemoteInfo>,
     problems: Vec<String>,
+    /// Local branch -> its upstream (`origin/main`).
+    upstreams: HashMap<String, String>,
 }
 
 fn read_cli(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData, String> {
@@ -718,7 +726,14 @@ fn read_cli(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData, String>
     // Lists that fail to load are reported in the status note, not shown
     // as empty without explanation.
     let mut problems: Vec<String> = Vec::new();
-    let branches = listed(&mut problems, "branches", branches);
+    let (branches, upstreams) = match branches {
+        Ok(found) => found,
+        Err(err) => {
+            let first = err.lines().next().unwrap_or("").trim().to_string();
+            problems.push(format!("could not list branches: {first}"));
+            Default::default()
+        }
+    };
     let raw = resolve_history(cwd, raw, status.oid.is_none(), &mut problems)?;
     let tags = listed(&mut problems, "tags", tags);
     let stashes = listed(&mut problems, "stashes", stashes);
@@ -731,6 +746,7 @@ fn read_cli(cwd: &Path, publish: &impl Fn(&str)) -> Result<SnapshotData, String>
         stashes,
         remotes,
         problems,
+        upstreams,
     })
 }
 
@@ -781,6 +797,7 @@ pub fn load_with_preview(
         stashes,
         remotes,
         problems,
+        upstreams,
     } = {
         // In process first (no helper processes, which are slow to start on
         // Windows); the CLI covers what gix does not.
@@ -891,6 +908,7 @@ pub fn load_with_preview(
         in_progress,
         staged_stats: Default::default(),
         unstaged_stats: Default::default(),
+        upstreams,
     })
 }
 
@@ -1249,6 +1267,7 @@ pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     )?;
     let locals: HashSet<String> = load_branches(&repo.path)
         .unwrap_or_default()
+        .0
         .into_iter()
         .filter(|b| !b.is_remote)
         .map(|b| b.name)
@@ -1546,6 +1565,66 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
             }
         }
         GitOp::Push => git_combined(cwd, &["push"]),
+        GitOp::RenameBranch { old, new } => {
+            validate_ref_name(old)?;
+            validate_ref_name(new)?;
+            git_str(cwd, &["branch", "-m", old.trim(), new.trim()])
+        }
+        GitOp::SetUpstream { branch, upstream } => {
+            validate_ref_name(branch)?;
+            match upstream {
+                Some(upstream) => {
+                    validate_ref_name(upstream)?;
+                    git_str(
+                        cwd,
+                        &[
+                            "branch",
+                            &format!("--set-upstream-to={}", upstream.trim()),
+                            branch.trim(),
+                        ],
+                    )
+                }
+                None => git_str(cwd, &["branch", "--unset-upstream", branch.trim()]),
+            }
+        }
+        GitOp::DeleteRemoteBranch { remote, branch } => {
+            validate_remote_name(remote)?;
+            validate_ref_name(branch)?;
+            let (remote, branch) = (remote.trim(), branch.trim());
+            let refspec = format!(":refs/heads/{branch}");
+            // Already gone there (servers say so as an error, local remotes
+            // as a warning): drop the stale local copy instead.
+            let already_gone = |text: &str| {
+                text.contains("remote ref does not exist") || text.contains("non-existent ref")
+            };
+            let out = match git_combined(cwd, &["push", remote, &refspec]) {
+                Ok(out) if !already_gone(&out) => out,
+                Ok(_) => {
+                    let tracking = format!("refs/remotes/{remote}/{branch}");
+                    let _ = git_str(cwd, &["update-ref", "-d", &tracking]);
+                    return Ok(format!(
+                        "`{branch}` was already gone on {remote}; removed the stale local copy"
+                    ));
+                }
+                Err(err) if already_gone(&err) => {
+                    let tracking = format!("refs/remotes/{remote}/{branch}");
+                    git_str(cwd, &["update-ref", "-d", &tracking])?;
+                    return Ok(format!(
+                        "`{branch}` was already gone on {remote}; removed the stale local copy"
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            // The remote's HEAD may have pointed at it (its default branch):
+            // a dangling symref would confuse later loads.
+            let head = format!("refs/remotes/{remote}/HEAD");
+            if git_str(cwd, &["symbolic-ref", "-q", &head])
+                .is_ok_and(|target| target.trim() == format!("refs/remotes/{remote}/{branch}"))
+            {
+                let _ = git_str(cwd, &["remote", "set-head", remote, "-d"]);
+            }
+            Ok(out)
+        }
         GitOp::PushSetUpstream {
             remote,
             local,

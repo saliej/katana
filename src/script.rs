@@ -238,6 +238,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && !view.file_diff_loading
                 && !view.file_diff_checking
                 && !view.resolving_push
+                && !view.stash_loading
                 && view
                     .settings_page
                     .as_ref()
@@ -1751,6 +1752,7 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                 "operations": operations,
                 "remotes": remotes,
                 "in_progress": view.snapshot.in_progress.map(|kind| kind.name()),
+                "upstreams": view.snapshot.upstreams,
                 "settings_page": settings_page,
                 "remote_tests": remote_tests,
                 "submodules": view.snapshot.submodules.iter().map(|s| json!({
