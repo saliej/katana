@@ -1022,6 +1022,21 @@ impl KatanaApp {
         let value = dialog.input.read(cx).text().trim().to_string();
         let reopen = dialog.clone();
         match dialog.kind {
+            PromptKind::MoveBookmark { tab, rev } => {
+                let started =
+                    tab.update(cx, |view, cx| view.jj_set_bookmark(value.clone(), rev, cx));
+                if !started {
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
+            PromptKind::RenameBookmark { tab, old } => {
+                let started = tab.update(cx, |view, cx| {
+                    view.jj_rename_bookmark(old, value.clone(), cx)
+                });
+                if !started {
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
             PromptKind::PushBookmark { tab, remote } => {
                 let started = tab.update(cx, |view, cx| {
                     view.jj_push_bookmark_to(&value, remote, true, cx)
@@ -2663,7 +2678,9 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::NewTag { tab, .. }
             | PromptKind::SavePatch { tab, .. }
             | PromptKind::PushUpstream { tab, .. }
-            | PromptKind::PushBookmark { tab, .. } => tab == view,
+            | PromptKind::PushBookmark { tab, .. }
+            | PromptKind::MoveBookmark { tab, .. }
+            | PromptKind::RenameBookmark { tab, .. } => tab == view,
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,

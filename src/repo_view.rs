@@ -430,6 +430,15 @@ pub enum PromptKind {
         /// The resolved push remote (None when ambiguous).
         remote: Option<String>,
     },
+    MoveBookmark {
+        tab: Entity<RepoView>,
+        /// The change id to point at.
+        rev: String,
+    },
+    RenameBookmark {
+        tab: Entity<RepoView>,
+        old: String,
+    },
     Init {
         vcs: VcsKind,
     },
@@ -1651,6 +1660,8 @@ impl RepoView {
                 kind: self.repo.kind,
                 current_branch: current_branch.as_deref(),
                 head_id: head_id.as_deref(),
+                branches: &self.snapshot.branches,
+                divergent: &self.divergent_changes(),
             },
         );
         self.context_menu = Some(ContextMenuState {
@@ -1698,6 +1709,8 @@ impl RepoView {
                     _ => None,
                 },
                 uninitialized_submodules: self.snapshot.submodules.iter().any(|s| !s.initialized()),
+                branches: &self.snapshot.branches,
+                working_copy: self.jj_working_copy_changes(),
             },
         );
         if entries.is_empty() {
@@ -1770,6 +1783,17 @@ impl RepoView {
             MenuAction::OpenSubmodule(path) => self.open_submodule(&path, cx),
             MenuAction::UpdateSubmodules { paths, init } => self.update_submodules(paths, init, cx),
             MenuAction::JjPushBookmark(name) => self.jj_push_bookmark(name, cx),
+            MenuAction::JjBookmarkSet { name, rev } => {
+                self.jj_set_bookmark(name, rev, cx);
+            }
+            MenuAction::JjMoveBookmarkHere(rev) => self.prompt_move_bookmark(rev, cx),
+            MenuAction::JjRenameBookmark(name) => self.prompt_rename_bookmark(name, cx),
+            MenuAction::JjTrack(name) => {
+                self.run_op("Track", Op::Jj(JjOp::BookmarkTrack(name)), false, cx)
+            }
+            MenuAction::JjUntrack(name) => {
+                self.run_op("Untrack", Op::Jj(JjOp::BookmarkUntrack(name)), false, cx)
+            }
             MenuAction::JjPushChange(rev) => self.jj_push_change(rev, cx),
         }
         cx.notify();
@@ -2628,6 +2652,217 @@ impl RepoView {
             false,
             cx,
         );
+        true
+    }
+
+    /// jj: change ids shared by several visible commits (divergent).
+    pub(crate) fn divergent_changes(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut divergent = Vec::new();
+        for change in self
+            .snapshot
+            .commits
+            .iter()
+            .filter_map(|c| c.change_id.as_ref())
+        {
+            if !seen.insert(change) && !divergent.contains(change) {
+                divergent.push(change.clone());
+            }
+        }
+        divergent
+    }
+
+    /// jj: how to name the working copy and its (first) parent in a
+    /// command: `@` and `@-`, which jj resolves after snapshotting, so they
+    /// work even when the change ids are divergent or the working copy was
+    /// rewritten since the last refresh. A merge's first parent is named by
+    /// change id (or commit id when that is divergent).
+    fn jj_working_copy_changes(&self) -> Option<(String, Option<String>)> {
+        if self.repo.kind != VcsKind::Jj {
+            return None;
+        }
+        let commits = &self.snapshot.commits;
+        let working = commits.iter().find(|c| c.is_working_copy)?;
+        let parent = match working.parents.as_slice() {
+            [] => None,
+            [_] => Some("@-".to_string()),
+            [first, ..] => {
+                let divergent = self.divergent_changes();
+                commits
+                    .iter()
+                    .find(|c| &c.id == first)
+                    .map(|c| match &c.change_id {
+                        Some(change) if !divergent.contains(change) => change.clone(),
+                        _ => c.id.clone(),
+                    })
+            }
+        };
+        Some(("@".to_string(), parent))
+    }
+
+    /// jj: tell when `name` exists on a remote without being tracked (a new
+    /// local bookmark of that name would not be connected to it).
+    fn warn_untracked_remote_namesake(&mut self, name: &str, cx: &mut Context<Self>) {
+        let untracked: Vec<String> = self
+            .snapshot
+            .branches
+            .iter()
+            .filter(|b| b.jj_remote().is_some() && b.jj_local_name() == name && !b.tracked)
+            .map(|b| b.name.clone())
+            .collect();
+        if let Some(remote) = untracked.first() {
+            self.emit_toast(
+                format!("`{remote}` exists but is not tracked: Track it to connect it to `{name}`"),
+                false,
+                cx,
+            );
+        }
+    }
+
+    pub fn jj_set_bookmark(&mut self, name: String, rev: String, cx: &mut Context<Self>) -> bool {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.emit_toast("Enter a bookmark name".to_string(), true, cx);
+            return false;
+        }
+        let is_new = !self
+            .snapshot
+            .branches
+            .iter()
+            .any(|b| !b.is_remote && b.name == name);
+        let started = self.run_op_started(
+            "Move bookmark",
+            Op::Jj(JjOp::BookmarkSet {
+                name: name.clone(),
+                rev,
+            }),
+            cx,
+        );
+        if started && is_new {
+            self.warn_untracked_remote_namesake(&name, cx);
+        }
+        started
+    }
+
+    /// Ask which bookmark to point at change `rev` (an existing one moves,
+    /// a new name creates one).
+    fn prompt_move_bookmark(&mut self, rev: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        // A guess: the only bookmark not already here, else one on the
+        // working copy or its parent (what was just worked on).
+        let commits = &self.snapshot.commits;
+        let here: Option<&str> = commits
+            .iter()
+            .find(|c| c.change_id.as_deref() == Some(rev.as_str()) || c.id == rev)
+            .map(|c| c.id.as_str());
+        let points_at =
+            |b: &crate::vcs::Branch, id: &str| !b.target.is_empty() && id.starts_with(&b.target);
+        let locals: Vec<&crate::vcs::Branch> = self
+            .snapshot
+            .branches
+            .iter()
+            .filter(|b| !b.is_remote && b.target != "-")
+            .filter(|b| !here.is_some_and(|id| points_at(b, id)))
+            .collect();
+        let near: Vec<&str> = commits
+            .iter()
+            .find(|c| c.is_working_copy)
+            .map(|c| {
+                let mut ids = vec![c.id.as_str()];
+                ids.extend(c.parents.iter().map(String::as_str));
+                ids
+            })
+            .unwrap_or_default();
+        let guess = match locals.as_slice() {
+            [only] => only.name.clone(),
+            _ => locals
+                .iter()
+                .find(|b| near.iter().any(|id| points_at(b, id)))
+                .map(|b| b.name.clone())
+                .unwrap_or_default(),
+        };
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new("bookmark", false, cx);
+            editor.set_text(guess.clone(), cx);
+            editor
+        });
+        let short: String = rev.chars().take(8).collect();
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: "Move bookmark here".to_string(),
+            description: format!(
+                "Point a bookmark at {short}: an existing one moves (also backwards or sideways), a new name creates one."
+            ),
+            confirm_label: "Move".to_string(),
+            input,
+            kind: PromptKind::MoveBookmark { tab, rev },
+        }));
+    }
+
+    fn prompt_rename_bookmark(&mut self, name: String, cx: &mut Context<Self>) {
+        let tab = cx.entity();
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new(name.clone(), false, cx);
+            editor.set_text(name.clone(), cx);
+            editor
+        });
+        let on_remote = self
+            .snapshot
+            .branches
+            .iter()
+            .any(|b| b.tracked && b.jj_local_name() == name && b.jj_remote().is_some());
+        cx.emit(RepoEvent::Prompt(PromptDialog {
+            title: format!("Rename '{name}'"),
+            description: if on_remote {
+                "jj renames the local bookmark only: push the new name, and push the old one's deletion, to rename it on the remote."
+                    .to_string()
+            } else {
+                "The new name:".to_string()
+            },
+            confirm_label: "Rename".to_string(),
+            input,
+            kind: PromptKind::RenameBookmark { tab, old: name },
+        }));
+    }
+
+    pub fn jj_rename_bookmark(&mut self, old: String, new: String, cx: &mut Context<Self>) -> bool {
+        let new = new.trim().to_string();
+        if new.is_empty() || new == old {
+            self.emit_toast("Enter a new name".to_string(), true, cx);
+            return false;
+        }
+        // A deleted bookmark (still listed while its remote is tracked)
+        // does not count: jj renames onto it.
+        if self
+            .snapshot
+            .branches
+            .iter()
+            .any(|b| !b.is_remote && b.name == new && (b.target != "-" || b.conflict))
+        {
+            self.emit_toast(format!("`{new}` already exists"), true, cx);
+            return false;
+        }
+        let started = self.run_op_started(
+            "Rename bookmark",
+            Op::Jj(JjOp::BookmarkRename {
+                old,
+                new: new.clone(),
+            }),
+            cx,
+        );
+        if started {
+            self.sidebar_selected = Some(format!("branch:{new}"));
+            self.warn_untracked_remote_namesake(&new, cx);
+        }
+        started
+    }
+
+    /// Run an operation; false (with a toast) when none could start
+    /// (another is running, or the repository is still loading).
+    fn run_op_started(&mut self, label: &str, op: Op, cx: &mut Context<Self>) -> bool {
+        if self.busy(cx) {
+            return false;
+        }
+        self.run_op(label, op, false, cx);
         true
     }
 

@@ -1502,6 +1502,7 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
                         "is_remote": b.is_remote,
                         "target": b.target,
                         "summary": b.summary,
+                        "tracked": b.tracked,
                     })
                 })
                 .collect();

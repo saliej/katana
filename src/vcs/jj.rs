@@ -38,8 +38,10 @@ const LOG_TEMPLATE: &str = concat!(
     r#"author.timestamp().format("%Y-%m-%d %H:%M") ++ "\x1f" ++ "#,
     r#"description.first_line() ++ "\x1f" ++ "#,
     // Remote bookmarks as `name@remote` (`b.name()` alone drops the remote).
-    r#"bookmarks.map(|b| if(b.remote(), b.name() ++ "@" ++ b.remote(), b.name())).join(",") ++ "\x1f" ++ "#,
-    r#"tags.map(|t| t.name()).join(",") ++ "\x1f" ++ "#,
+    // Names jj must quote can contain `,` or `@`: \x1d separates refs, \x1c
+    // a bookmark from its remote.
+    r#"bookmarks.map(|b| if(b.remote(), b.name() ++ "\x1c" ++ b.remote(), b.name())).join("\x1d") ++ "\x1f" ++ "#,
+    r#"tags.map(|t| t.name()).join("\x1d") ++ "\x1f" ++ "#,
     r#"if(conflict, "1", "0") ++ "\x1e""#,
 );
 
@@ -166,30 +168,25 @@ fn parse_commits(raw: &str, working_copy: &WorkingCopyInfo) -> Vec<Commit> {
             .map(str::to_string)
             .collect();
         let mut refs = Vec::new();
-        for name in fields[7]
-            .split(',')
-            .map(str::trim)
-            // `@git` mirrors the colocated Git repository's own refs.
-            .filter(|s| !s.is_empty() && !s.ends_with("@git"))
-        {
-            let (kind, is_head) = if name.contains('@') {
-                (RefKind::RemoteBranch, false)
-            } else {
-                (RefKind::Bookmark, false)
+        for entry in fields[7].split('\x1d').filter(|s| !s.trim().is_empty()) {
+            let (name, kind) = match entry.split_once('\x1c') {
+                // `@git` mirrors the colocated Git repository's own refs.
+                Some((_, remote)) if jj_unquote(remote) == "git" => continue,
+                Some((name, remote)) => (
+                    format!("{}@{}", jj_unquote(name), jj_unquote(remote)),
+                    RefKind::RemoteBranch,
+                ),
+                None => (jj_unquote(entry), RefKind::Bookmark),
             };
             refs.push(RefLabel {
-                name: name.to_string(),
+                name,
                 kind,
-                is_head,
+                is_head: false,
             });
         }
-        for name in fields[8]
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        for name in fields[8].split('\x1d').filter(|s| !s.trim().is_empty()) {
             refs.push(RefLabel {
-                name: name.to_string(),
+                name: jj_unquote(name),
                 kind: RefKind::Tag,
                 is_head: false,
             });
@@ -212,7 +209,7 @@ fn parse_commits(raw: &str, working_copy: &WorkingCopyInfo) -> Vec<Commit> {
 }
 
 const BOOKMARK_TEMPLATE: &str = concat!(
-    r#"if(remote, name ++ "@" ++ remote, name) ++ "\t" ++ "#,
+    r#"name ++ "\t" ++ "#,
     r#"if(normal_target, normal_target.commit_id().short(), "-") ++ "\t" ++ "#,
     r#"if(remote, "remote", "local") ++ "\t" ++ "#,
     r#"if(remote, remote, "") ++ "\t" ++ "#,
@@ -237,12 +234,19 @@ fn load_bookmarks(cwd: &Path, working_copy: &WorkingCopyInfo) -> Vec<Branch> {
         if fields.len() < 7 {
             continue;
         }
-        let name = fields[0].trim();
-        if name.is_empty() {
+        // Printed quoted when jj needs quoting; `name@remote` is built here
+        // from the plain parts.
+        let local_name = jj_unquote(fields[0]);
+        if local_name.is_empty() {
             continue;
         }
         let is_remote = fields[2].trim() == "remote";
-        let remote_name = fields[3].trim();
+        let remote_name = jj_unquote(fields[3]);
+        let name = if is_remote {
+            format!("{local_name}@{remote_name}")
+        } else {
+            local_name
+        };
         // In colocated repositories jj exposes a synthetic `@git` remote for
         // the underlying Git refs; don't show those as duplicate bookmarks.
         if is_remote && remote_name == "git" {
@@ -277,12 +281,8 @@ fn load_tags(cwd: &Path) -> Vec<String> {
     };
     raw.lines()
         .filter_map(|line| {
-            let name = line.split('\t').next()?.trim();
-            if name.is_empty() {
-                None
-            } else {
-                Some(name.to_string())
-            }
+            let name = jj_unquote(line.split('\t').next()?);
+            if name.is_empty() { None } else { Some(name) }
         })
         .collect()
 }
@@ -564,6 +564,53 @@ pub fn push_remote(repo: &Repo, remotes: &[String]) -> Option<String> {
     }
 }
 
+/// A jj string literal: bookmark names are parsed as revset symbols, so
+/// names like `fix#12` or `a,b` (valid in Git) need quoting.
+/// A name as jj's templates print it (quoted when it needs quoting, e.g.
+/// `"fix#12"`), back to the plain name.
+fn jj_unquote(text: &str) -> String {
+    let text = text.trim();
+    let Some(inner) = text
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .filter(|_| text.len() >= 2)
+    else {
+        return text.to_string();
+    };
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn jj_quote(name: &str) -> String {
+    format!(
+        "\"{}\"",
+        name.trim().replace('\\', "\\\\").replace('"', "\\\"")
+    )
+}
+
+/// A bookmark name jj takes literally: also free of the characters its
+/// patterns use (`track` and `--bookmark` read patterns).
+fn validate_bookmark_name(name: &str) -> Result<(), String> {
+    validate_ref_name(name)?;
+    if name.contains(['{', '}', '*', '?', '[', ']']) {
+        return Err(format!(
+            "Unsupported characters in bookmark `{}`",
+            name.trim()
+        ));
+    }
+    Ok(())
+}
+
 fn validate_remote_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
@@ -683,6 +730,39 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
             validate_ref_name(name)?;
             jj_str(cwd, &["bookmark", "delete", name.trim()])
         }
+        JjOp::BookmarkSet { name, rev } => {
+            validate_bookmark_name(name)?;
+            validate_rev(rev)?;
+            jj_combined(cwd, &["bookmark", "set", &jj_quote(name), "-r", rev.trim()])
+        }
+        JjOp::BookmarkRename { old, new } => {
+            validate_bookmark_name(old)?;
+            validate_bookmark_name(new)?;
+            let out = jj_combined(cwd, &["bookmark", "rename", &jj_quote(old), &jj_quote(new)])?;
+            Ok(if out.contains("were not renamed") {
+                format!(
+                    "Renamed the local bookmark; on the remote it keeps its old name (push the new one, and the old one's deletion, to rename it there)\n{out}"
+                )
+            } else {
+                out
+            })
+        }
+        JjOp::BookmarkTrack(remote_bookmark) | JjOp::BookmarkUntrack(remote_bookmark) => {
+            let (name, remote) = remote_bookmark
+                .rsplit_once('@')
+                .ok_or_else(|| format!("`{remote_bookmark}` is not a remote bookmark"))?;
+            validate_bookmark_name(name)?;
+            validate_remote_name(remote)?;
+            let verb = if matches!(op, JjOp::BookmarkTrack(_)) {
+                "track"
+            } else {
+                "untrack"
+            };
+            jj_combined(
+                cwd,
+                &["bookmark", verb, &format!("{}@{remote}", jj_quote(name))],
+            )
+        }
         JjOp::GitFetch => jj_combined(cwd, &["git", "fetch"]),
         JjOp::GitPush => jj_combined(cwd, &["git", "push"]),
         JjOp::PushBookmark {
@@ -703,10 +783,10 @@ pub fn run_jj_op(repo: &Repo, op: &JjOp) -> Result<String, String> {
                 validate_remote_name(remote)?;
                 out.push(jj_combined(
                     cwd,
-                    &["bookmark", "track", &format!("{name}@{remote}")],
+                    &["bookmark", "track", &format!("{}@{remote}", jj_quote(name))],
                 )?);
             }
-            let pattern = format!("exact:{name}");
+            let pattern = format!("exact:{}", jj_quote(name));
             let mut args = vec!["git", "push", "--bookmark", pattern.as_str()];
             let mut tracked = vec!["git", "push"];
             if let Some(remote) = remote {
@@ -791,6 +871,16 @@ mod tests {
     }
 
     #[test]
+    fn quotes_bookmark_names_as_jj_strings() {
+        assert_eq!(jj_quote("main"), r#""main""#);
+        assert_eq!(jj_quote("fix#12"), r#""fix#12""#);
+        assert_eq!(jj_quote(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert!(validate_bookmark_name("feature/x").is_ok());
+        assert!(validate_bookmark_name("-x").is_err());
+        assert!(validate_bookmark_name("a{b,c}").is_err());
+    }
+
+    #[test]
     fn splits_brace_renames_and_ignores_plain_paths() {
         assert_eq!(
             split_jj_rename("sub/{old.txt => new.txt}"),
@@ -827,7 +917,7 @@ mod tests {
                 "ui@test.local",
                 "2025-01-02 03:04",
                 "Feature work",
-                "main,feat@origin",
+                "main\x1dfeat\x1corigin\x1d\"a,b\"\x1dx\x1cgit",
                 "v1.0",
                 "1",
             ]),
@@ -876,6 +966,8 @@ mod tests {
             vec![
                 ("main", RefKind::Bookmark),
                 ("feat@origin", RefKind::RemoteBranch),
+                // Quoted by jj (a `,` needs it); `@git` refs are dropped.
+                ("a,b", RefKind::Bookmark),
                 ("v1.0", RefKind::Tag),
             ]
         );
