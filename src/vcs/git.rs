@@ -607,6 +607,8 @@ fn load_branches(cwd: &Path) -> Result<Vec<Branch>, String> {
                 is_remote: false,
                 target: fields[2].to_string(),
                 summary: fields[3].to_string(),
+                tracked: false,
+                conflict: false,
             });
         }
     }
@@ -630,6 +632,8 @@ fn load_branches(cwd: &Path) -> Result<Vec<Branch>, String> {
                 is_remote: true,
                 target: fields[2].to_string(),
                 summary: fields[3].to_string(),
+                tracked: true,
+                conflict: false,
             });
         }
     }

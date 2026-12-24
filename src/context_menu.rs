@@ -39,6 +39,10 @@ pub enum MenuAction {
         id: String,
         label: String,
     },
+    /// jj: push a bookmark (creating it on the remote if new).
+    JjPushBookmark(String),
+    /// jj: push a change under a generated `push-...` bookmark.
+    JjPushChange(String),
     // Sidebar items.
     NewBranch,
     FetchRemote(String),
@@ -255,9 +259,19 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             ]);
             entries
         }
-        (SidebarItem::LocalBranch { name, .. }, VcsKind::Jj) => vec![
+        (SidebarItem::LocalBranch { name, target, .. }, VcsKind::Jj) => vec![
             MenuEntry::Header(name.clone()),
             MenuEntry::item("New Change Here", MenuAction::CheckoutBranch(name.clone())),
+            // A deleted (or conflicted) bookmark has no target: pushing it
+            // deletes it on the remote.
+            MenuEntry::item(
+                if target == "-" {
+                    format!("Push Deletion of '{name}'")
+                } else {
+                    format!("Push '{name}'")
+                },
+                MenuAction::JjPushBookmark(name.clone()),
+            ),
             MenuEntry::Separator,
             MenuEntry::item("Delete...", MenuAction::RequestDeleteBranch(name.clone())),
             MenuEntry::Separator,
@@ -564,6 +578,10 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
                     "New Change Here",
                     MenuAction::CheckoutBranch(name.clone()),
                 ));
+                sub.push(MenuEntry::item(
+                    format!("Push '{name}'"),
+                    MenuAction::JjPushBookmark(name.clone()),
+                ));
                 sub.push(MenuEntry::Separator);
                 sub.push(MenuEntry::item(
                     "Delete...",
@@ -635,6 +653,10 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
     entries.push(MenuEntry::item(
         "New Tag...",
         MenuAction::NewTagAt(id.clone()),
+    ));
+    entries.push(MenuEntry::item(
+        "Push Change (New push- Bookmark)",
+        MenuAction::JjPushChange(commit.change_id.clone().unwrap_or_else(|| id.clone())),
     ));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(
