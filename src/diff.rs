@@ -428,6 +428,25 @@ pub struct GraphRow {
 }
 
 /// Compute lane assignments for the commit list.
+/// The graph of a selection of commits (search results): parents outside
+/// it are left out, so unrelated commits do not leave open lanes behind.
+pub fn compute_subset_graph(commits: &[Commit]) -> Vec<GraphRow> {
+    let ids: std::collections::HashSet<&str> = commits.iter().map(|c| c.id.as_str()).collect();
+    let linked: Vec<Commit> = commits
+        .iter()
+        .map(|c| Commit {
+            parents: c
+                .parents
+                .iter()
+                .filter(|p| ids.contains(p.as_str()))
+                .cloned()
+                .collect(),
+            ..c.clone()
+        })
+        .collect();
+    compute_graph(&linked)
+}
+
 pub fn compute_graph(commits: &[Commit]) -> Vec<GraphRow> {
     let mut lanes: Vec<Option<String>> = Vec::new();
     let mut rows = Vec::with_capacity(commits.len());

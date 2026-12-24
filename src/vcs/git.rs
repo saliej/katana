@@ -1302,6 +1302,70 @@ fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
     lines
 }
 
+/// `text` as an extended regex matching it literally (for `-G`).
+pub fn content_regex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `git log` over everything shown in the history, filtered by `query`.
+pub fn search_history(
+    repo: &Repo,
+    query: &HistoryQuery,
+    local_branches: &HashSet<String>,
+) -> Result<Vec<Commit>, String> {
+    let mut args: Vec<String> = [
+        "--no-pager",
+        "--literal-pathspecs",
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--no-show-signature",
+        "--branches",
+        "--remotes",
+        "--tags",
+        "--date-order",
+        "-n",
+        "600",
+        "--no-color",
+        LOG_FORMAT,
+        // Plain text, either case, every word.
+        "--regexp-ignore-case",
+        "--fixed-strings",
+        "--all-match",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // An unborn HEAD still leaves other branches to search.
+    if has_head(&repo.path) {
+        args.push("HEAD".to_string());
+    }
+    for word in &query.message {
+        args.push(format!("--grep={word}"));
+    }
+    if let Some(author) = &query.author {
+        args.push(format!("--author={author}"));
+    }
+    if let Some(content) = &query.content {
+        // Any added or removed line with the text (-S would only see
+        // changes in how often it occurs).
+        args.push(format!("-G{}", content_regex(content)));
+    }
+    if let Some(path) = &query.path {
+        args.push("--".to_string());
+        args.push(path.clone());
+    }
+    let raw = git_owned(&repo.path, &args)?;
+    Ok(parse_log_records(&raw, local_branches))
+}
+
 pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     let raw = git_str(
         &repo.path,

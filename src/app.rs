@@ -1231,7 +1231,7 @@ impl KatanaApp {
             PromptKind::SavePatch { tab, rev } => {
                 let (repo, commit) = {
                     let view = tab.read(cx);
-                    let commit = view.snapshot.commits.iter().find(|c| c.id == rev).cloned();
+                    let commit = view.find_commit(&rev).cloned();
                     (view.repo.clone(), commit)
                 };
                 match commit {
@@ -2931,7 +2931,15 @@ impl KatanaApp {
                 self.overlay = None;
                 cx.notify();
             }
-            None => {}
+            // Enter in the history filter searches the whole history.
+            None => {
+                if let Some(view) = self.active_view() {
+                    let filter = view.read(cx).filter.read(cx).focus_handle.clone();
+                    if filter.is_focused(_window) {
+                        view.update(cx, |view, cx| view.start_search(cx));
+                    }
+                }
+            }
         }
     }
 

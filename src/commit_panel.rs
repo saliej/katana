@@ -32,13 +32,7 @@ impl RepoView {
         let Some(selected_id) = self.selected_commit.clone() else {
             return placeholder("Select a commit to inspect it");
         };
-        let Some(commit) = self
-            .snapshot
-            .commits
-            .iter()
-            .find(|c| c.id == selected_id)
-            .cloned()
-        else {
+        let Some(commit) = self.find_commit(&selected_id).cloned() else {
             return placeholder("Commit not found");
         };
         let settings = cx.global::<Settings>();
@@ -260,7 +254,7 @@ impl RepoView {
             );
         }
         for (ix, parent) in commit.parents.iter().enumerate() {
-            let known = self.snapshot.commits.iter().find(|c| &c.id == parent);
+            let known = self.find_commit(parent);
             let short: String = parent.chars().take(8).collect();
             let target = parent.clone();
             let mut row = div()

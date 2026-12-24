@@ -127,6 +127,14 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   marked with a check; **Remotes** with their branches grouped the same way;
   **Tags**; **Stashes**. The filter shows only matching entries, with their
   folders opened.
+- **History search**: typing in the history filter narrows the loaded
+  commits; Enter searches the whole history (every branch, remote and tag)
+  and lists the matches under a banner with Clear. Plain words must all be
+  in the commit message (a quoted phrase matches as a whole); `author:`,
+  `path:` and `content:` (a line added or removed containing the text)
+  narrow it, combine, and take quoted values (`author:"Ann Lee" path:src/`).
+  Matching is case-insensitive; up to 600 results, refreshed when the
+  history changes.
 - Clicking a branch, remote branch or tag selects its commit in All Commits;
   double-clicking a local branch checks it out. Clicking a stash shows its
   changes (file list and diff) with Apply / Pop / Drop.
@@ -310,7 +318,7 @@ Supported commands:
 | Area | Commands |
 | --- | --- |
 | Tabs / repos | `open <path>`, `open-dialog`, `clone <url> [dest]`, `init <path> [git\|jj]`, `close-tab [i]`, `tab <i>`, `tab-next`, `tab-prev` |
-| Navigation | `section <history\|changes\|branches\|remotes\|tags\|stashes>`, `select-commit <i\|id>`, `select-next`, `select-prev`, `select-file <i\|path>`, `filter <text>` |
+| Navigation | `section <history\|changes\|branches\|remotes\|tags\|stashes>`, `select-commit <i\|id>`, `select-next`, `select-prev`, `select-file <i\|path>`, `filter <text>`, `search [text]`, `search-clear` |
 | Composer | `message <text>`, `amend <on\|off>`, `commit`, `describe`, `jj-new`, `jj-squash`, `jj-undo` |
 | Files | `stage <path>`, `unstage <path>`, `stage-all`, `unstage-all`, `discard <path>`, `restore <path>` |
 | Remotes | `add-remote <name> <url>`, `remove-remote <name>`, `fetch-remote <name>`, `prune-remote <name>` |
@@ -533,7 +541,7 @@ below tracks the remaining gaps honestly.
 | Fetch / Pull / Push | Done (Git; jj fetch/push). No push options/force/upstream dialogs yet |
 | Remotes: list, add, remove, fetch, prune | Done (Git: fetch/prune/remove; jj: list/add/remove/fetch) |
 | Commit history, visual commit graph, ref badges | Done |
-| Commit search | Partial: live filter over loaded commits (600) — no full-repo pickaxe/log search UI |
+| Commit search | Yes: live filter over loaded commits; Enter searches all history by message, author, path and content |
 | Branch management (create/checkout/delete) | Done; no rename/branch description/upstream config |
 | Create branch at commit | Done |
 | Tags (create/delete/display/push) | Create/delete/display done; push tag not yet |

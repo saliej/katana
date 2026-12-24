@@ -2814,6 +2814,224 @@ fn run_jj(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// Runs a script of history searches against `repo` and returns the states.
+fn run_search_script(repo: &Path, tag: &str, searches: &[&str]) -> Vec<Value> {
+    let config = temp_dir(&format!("{tag}-config"));
+    let scripts = temp_dir(&format!("{tag}-scripts"));
+    let script_path = scripts.path().join("search.script");
+    let mut script = format!("open {}\nwait\n", repo.display());
+    for search in searches {
+        script.push_str(&format!("search {search}\nwait\nstate\n"));
+    }
+    // The first search's newest result shows its details, and stays
+    // selected through a refresh.
+    script.push_str(&format!(
+        "search {}\nwait\nselect-commit 0\nwait\nstate\nrefresh\nwait\nstate\nsearch-clear\nstate\nquit\n",
+        searches[0]
+    ));
+    std::fs::write(&script_path, script).unwrap();
+    let child = katana_cmd()
+        .env("KATANA_CONFIG_DIR", config.path())
+        .arg("--script")
+        .arg(&script_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn katana");
+    let output = wait_with_timeout(child, Duration::from_secs(60));
+    assert!(
+        output.status.success(),
+        "katana failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses = parse_lines(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        responses.iter().all(|r| r["ok"] == true),
+        "every command should succeed: {responses:?}"
+    );
+    responses
+        .iter()
+        .filter_map(|r| r.get("result"))
+        .filter(|r| r.get("tabs").is_some())
+        .map(|r| r["tabs"][0].clone())
+        .collect()
+}
+
+fn search_ids(tab: &Value) -> Vec<String> {
+    tab["search"]["ids"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no search results: {tab}"))
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn scripted_ui_searches_git_history() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    // An old commit buried under more commits than the history list loads.
+    let repo = temp_dir("search-git");
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    let mut stream = String::new();
+    let commit =
+        |stream: &mut String, n: usize, author: &str, msg: &str, file: &str, body: &str| {
+            let parent = if n > 1 {
+                format!("from :{}\n", n - 1)
+            } else {
+                String::new()
+            };
+            stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{n}\nauthor {author} <a@test.local> {t} +0000\n\
+             committer {author} <a@test.local> {t} +0000\ndata {len}\n{msg}\n{parent}\
+             M 644 inline {file}\ndata {blen}\n{body}\n",
+                t = 1_600_000_000 + n * 60,
+                len = msg.len(),
+                blen = body.len(),
+            ));
+        };
+    commit(
+        &mut stream,
+        1,
+        "Ancient Author",
+        "Bury the needle",
+        "deep/needle.txt",
+        "magic_token\n",
+    );
+    for n in 2..=650 {
+        commit(
+            &mut stream,
+            n,
+            "UI Test",
+            &format!("Filler {n}"),
+            "filler.txt",
+            &format!("{n}\n"),
+        );
+    }
+    let mut child = git_cmd(&repo, &["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    run_git(&repo, &["checkout", "-q", "main"]);
+    let needle = String::from_utf8_lossy(
+        &git_cmd(&repo, &["rev-list", "--max-parents=0", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let tabs = run_search_script(
+        &repo,
+        "search-git",
+        &[
+            "NEEDLE",
+            "author:ancient",
+            "path:deep/needle.txt",
+            "content:magic_token",
+            "author:\"UI Test\" path:deep",
+            "\"Filler 64\"",
+            "needle bury",
+        ],
+    );
+    for (i, tab) in tabs[..4].iter().enumerate() {
+        assert_eq!(search_ids(tab), vec![needle.clone()], "search {i}: {tab}");
+    }
+    assert!(search_ids(&tabs[4]).is_empty(), "terms combine");
+    // The phrase `Filler 64` also matches 640 to 649.
+    assert_eq!(search_ids(&tabs[5]).len(), 11);
+    // Words match in any order.
+    assert_eq!(search_ids(&tabs[6]), vec![needle.clone()]);
+    // Selecting a result beyond the loaded history shows it.
+    assert_eq!(tabs[7]["selected_commit"], needle.as_str());
+    assert_eq!(tabs[7]["detail_message"], "Bury the needle");
+    assert_eq!(
+        tabs[8]["selected_commit"],
+        needle.as_str(),
+        "kept on refresh"
+    );
+    assert!(tabs[9]["search"].is_null());
+    assert_ne!(tabs[9]["selected_commit"], needle.as_str());
+}
+
+#[test]
+fn scripted_ui_searches_jj_history() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let repo = temp_dir("search-jj");
+    run_jj(&repo, &["git", "init", "--colocate"]);
+    std::fs::create_dir(repo.join("deep")).unwrap();
+    std::fs::write(repo.join("deep/needle.txt"), "magic_token\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Bury the needle"]);
+    run_jj(
+        &repo,
+        &[
+            "metaedit",
+            "-r",
+            "@-",
+            "--author",
+            "Ancient Author <a@test.local>",
+        ],
+    );
+    std::fs::write(repo.join("other.txt"), "plain\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "Unrelated work"]);
+    let needle = String::from_utf8_lossy(
+        &Command::new("jj")
+            .current_dir(&repo)
+            .env("JJ_CONFIG", empty_config_path())
+            .args([
+                "log",
+                "--no-graph",
+                "-r",
+                "description(substring:\"needle\")",
+                "-T",
+                "commit_id",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let tabs = run_search_script(
+        &repo,
+        "search-jj",
+        &[
+            "NEEDLE",
+            "author:ancient",
+            "path:deep/needle.txt",
+            "content:magic_token",
+            "author:\"UI Test\" path:deep",
+        ],
+    );
+    let found = |tab: &Value| -> Vec<String> { search_ids(tab) };
+    for (i, tab) in tabs[..4].iter().enumerate() {
+        assert_eq!(found(tab), vec![needle.clone()], "search {i}: {tab}");
+    }
+    assert!(found(&tabs[4]).is_empty(), "terms combine");
+    assert_eq!(tabs[5]["detail_message"], "Bury the needle");
+    assert_eq!(
+        tabs[6]["selected_commit"],
+        needle.as_str(),
+        "kept on refresh"
+    );
+    assert!(tabs[7]["search"].is_null());
+}
+
 #[test]
 fn scripted_ui_jj_splits_squashes_and_absorbs() {
     if !display_available() || !jj_available() {
