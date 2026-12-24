@@ -69,24 +69,43 @@ fn resolve_conflict(cwd: &Path, path: &str, with: &ResolveWith) -> Result<String
         full.extend_from_slice(args);
         git_str(cwd, &full)
     };
+    // The index's stages: "<mode> <id> <stage>\t<path>".
+    let stages = literal(&["ls-files", "-u", "--", path])?;
+    let stages: Vec<(String, String, String)> = stages
+        .lines()
+        .filter_map(|l| {
+            let (meta, _) = l.split_once('\t')?;
+            let mut fields = meta.split_whitespace();
+            Some((
+                fields.next()?.to_string(),
+                fields.next()?.to_string(),
+                fields.next()?.to_string(),
+            ))
+        })
+        .collect();
+    if stages.is_empty() {
+        return Err(format!("`{path}` is not conflicted"));
+    }
     let side = match with {
         ResolveWith::Text(text) => {
-            std::fs::write(&file, text).map_err(|e| format!("{path}: {e}"))?;
+            write_resolved(&file, path, text)?;
             return literal(&["add", "--", path]);
         }
         ResolveWith::Ours => ("--ours", "2"),
         ResolveWith::Theirs => ("--theirs", "3"),
     };
-    // The index's stages say whether that side kept the file.
-    let stages = literal(&["ls-files", "-u", "--", path])?;
-    let has_side = stages
-        .lines()
-        .any(|l| l.split_whitespace().nth(2) == Some(side.1));
-    if has_side {
-        literal(&["checkout", side.0, "--", path])?;
-        literal(&["add", "--", path])
-    } else {
-        literal(&["rm", "--quiet", "--", path])
+    match stages.iter().find(|(_, _, stage)| stage == side.1) {
+        // A submodule: record that side's commit.
+        Some((mode, id, _)) if mode == "160000" => {
+            let info = format!("160000,{id},{path}");
+            literal(&["update-index", "--cacheinfo", &info])
+        }
+        Some(_) => {
+            literal(&["checkout", side.0, "--", path])?;
+            literal(&["add", "--", path])
+        }
+        // That side deleted the file.
+        None => literal(&["rm", "--quiet", "--", path]),
     }
 }
 

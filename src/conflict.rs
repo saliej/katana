@@ -90,20 +90,19 @@ pub fn parse(text: &str) -> Option<Vec<Part>> {
     let mut found = false;
     while ix < lines.len() {
         let line = lines[ix];
-        match marker(line) {
-            Some(('<', len, label)) => {
-                let (hunk, next) = parse_hunk(&lines, ix + 1, len, label)?;
-                if !clean.is_empty() {
-                    parts.push(Part::Clean(std::mem::take(&mut clean)));
-                }
-                parts.push(Part::Conflict(hunk));
-                found = true;
-                ix = next;
+        // A marker-like line that starts no complete conflict is text.
+        if let Some(('<', len, label)) = marker(line)
+            && let Some((hunk, next)) = parse_hunk(&lines, ix + 1, len, label)
+        {
+            if !clean.is_empty() {
+                parts.push(Part::Clean(std::mem::take(&mut clean)));
             }
-            _ => {
-                clean.push(line.to_string());
-                ix += 1;
-            }
+            parts.push(Part::Conflict(hunk));
+            found = true;
+            ix = next;
+        } else {
+            clean.push(line.to_string());
+            ix += 1;
         }
     }
     if !clean.is_empty() {
@@ -112,19 +111,54 @@ pub fn parse(text: &str) -> Option<Vec<Part>> {
     found.then_some(parts)
 }
 
+/// jj's note on a section whose last line has no line ending.
+const NO_NEWLINE: &str = "(no terminating newline)";
+
+/// A section label without jj's no-newline note, and whether it had one.
+fn strip_no_newline(label: &str) -> (String, bool) {
+    match label.strip_suffix(NO_NEWLINE) {
+        Some(rest) => (rest.trim_end().to_string(), true),
+        None => (label.to_string(), false),
+    }
+}
+
+fn drop_final_newline(lines: &mut [String]) {
+    if let Some(last) = lines.last_mut() {
+        let trimmed = last.trim_end_matches(['\n', '\r']).len();
+        last.truncate(trimmed);
+    }
+}
+
 /// Parse one conflict starting after its `<<<<<<<` line; returns it and the
 /// index after its end marker.
 fn parse_hunk(lines: &[&str], start: usize, len: usize, label: &str) -> Option<(Hunk, usize)> {
     let mut sides: Vec<Side> = Vec::new();
     let mut bases: Vec<Vec<String>> = Vec::new();
     let mut section: Option<Section> = None;
+    // jj's own styles (`%%%%%%%`, `+++++++`, `-------`) open with
+    // "conflict N of M"; anything else is Git's (`|||||||`, `=======`), and
+    // the other style's markers are text.
+    let git_style = !label.to_ascii_lowercase().starts_with("conflict ");
     // A jj `\\\\\\\` line continues the header before it.
     let mut in_header = false;
+    let mut side_no_newline: Vec<usize> = Vec::new();
+    let mut base_no_newline: Vec<usize> = Vec::new();
     let mut ix = start;
     while ix < lines.len() {
         let line = lines[ix];
         ix += 1;
-        if let Some((c, _, rest)) = marker(line).filter(|m| m.1 == len) {
+        let kind = marker(line).filter(|m| m.1 == len).filter(|(c, _, _)| {
+            if git_style {
+                !matches!(c, '%' | '+' | '-' | '\\')
+            } else {
+                !matches!(c, '|' | '=')
+            }
+        });
+        if let Some((c, _, rest)) = kind {
+            // Another opener: the first was not one.
+            if c == '<' {
+                return None;
+            }
             // Git style: an empty "ours" has no lines before `|`/`=`.
             if section.is_none() && matches!(c, '|' | '=') {
                 sides.push(Side {
@@ -133,15 +167,22 @@ fn parse_hunk(lines: &[&str], start: usize, len: usize, label: &str) -> Option<(
                 });
                 section = Some(Section::Ours);
             }
+            let (rest, no_newline) = strip_no_newline(rest);
             match c {
                 '>' => {
                     if matches!(section, Some(Section::Theirs))
                         && let Some(side) = sides.last_mut()
                     {
-                        side.label = rest.to_string();
+                        side.label = rest;
                     }
                     if sides.len() < 2 {
                         return None;
+                    }
+                    for &s in &side_no_newline {
+                        drop_final_newline(&mut sides[s].lines);
+                    }
+                    for &b in &base_no_newline {
+                        drop_final_newline(&mut bases[b]);
                     }
                     let base = (bases.len() == 1).then(|| bases.remove(0));
                     return Some((Hunk { sides, base }, ix));
@@ -162,9 +203,12 @@ fn parse_hunk(lines: &[&str], start: usize, len: usize, label: &str) -> Option<(
                 '%' => {
                     bases.push(Vec::new());
                     sides.push(Side {
-                        label: rest.to_string(),
+                        label: rest,
                         lines: Vec::new(),
                     });
+                    if no_newline {
+                        base_no_newline.push(bases.len() - 1);
+                    }
                     section = Some(Section::Diff {
                         base: bases.len() - 1,
                         side: sides.len() - 1,
@@ -177,19 +221,28 @@ fn parse_hunk(lines: &[&str], start: usize, len: usize, label: &str) -> Option<(
                     if let Some(side) = sides.last_mut() {
                         side.label = rest.trim_start_matches("to:").trim().to_string();
                     }
+                    if no_newline {
+                        side_no_newline.push(sides.len() - 1);
+                    }
                     continue;
                 }
                 '+' => {
                     sides.push(Side {
-                        label: rest.to_string(),
+                        label: rest,
                         lines: Vec::new(),
                     });
+                    if no_newline {
+                        side_no_newline.push(sides.len() - 1);
+                    }
                     section = Some(Section::Side(sides.len() - 1));
                     in_header = false;
                     continue;
                 }
                 '-' => {
                     bases.push(Vec::new());
+                    if no_newline {
+                        base_no_newline.push(bases.len() - 1);
+                    }
                     section = Some(Section::Base);
                     in_header = false;
                     continue;
@@ -274,9 +327,30 @@ pub fn resolved_text(hunk: &Hunk, choice: &Choice) -> String {
         Choice::All => hunk.sides.iter().map(|s| join(&s.lines)).collect(),
         Choice::AllReversed => hunk.sides.iter().rev().map(|s| join(&s.lines)).collect(),
         Choice::Base => hunk.base.as_deref().map(join).unwrap_or_default(),
-        Choice::Custom(text) if text.is_empty() || text.ends_with('\n') => text.clone(),
-        Choice::Custom(text) => format!("{text}\n"),
+        Choice::Custom(text) => custom_text(text, hunk),
     }
+}
+
+/// Typed text with the line endings of the conflict's own lines (CRLF in a
+/// CRLF file) and a final line ending.
+fn custom_text(text: &str, hunk: &Hunk) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let crlf = hunk
+        .sides
+        .iter()
+        .flat_map(|s| s.lines.iter())
+        .any(|l| l.ends_with("\r\n"));
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let mut out: String = text
+        .split_inclusive('\n')
+        .map(|l| format!("{}{eol}", l.trim_end_matches(['\n', '\r'])))
+        .collect();
+    if out.is_empty() {
+        out.push_str(eol);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -365,6 +439,47 @@ mod tests {
         assert_eq!(hunk.sides[1].lines, lines("two\n"));
         assert_eq!(hunk.base, Some(lines("zero\n")));
         assert_eq!(resolve(&parts, &[Some(Choice::Base)]).unwrap(), "zero\n");
+    }
+
+    #[test]
+    fn handles_stray_markers_styles_and_missing_newlines() {
+        // A stray marker in clean text does not hide a real conflict.
+        let text = "<<<<<<< not a marker\nx\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> t\n";
+        let parts = parse(text).unwrap();
+        assert_eq!(conflict_count(&parts), 1);
+        assert_eq!(
+            resolve(&parts, &[Some(Choice::Side(1))]).unwrap(),
+            "<<<<<<< not a marker\nx\nb\n"
+        );
+        // jj-looking lines inside a Git conflict are content.
+        let parts =
+            parse("<<<<<<< HEAD\n+++++++\nmain\n=======\n-------\nfeat\n>>>>>>> f\n").unwrap();
+        let Part::Conflict(hunk) = &parts[0] else {
+            panic!()
+        };
+        assert_eq!(hunk.sides[0].lines, lines("+++++++\nmain\n"));
+        assert_eq!(hunk.sides[1].lines, lines("-------\nfeat\n"));
+        // jj's no-newline note.
+        let text = concat!(
+            "<<<<<<< conflict 1 of 1\n",
+            "+++++++ side #1 (no terminating newline)\n",
+            "one\n",
+            "+++++++ side #2\n",
+            "two\n",
+            ">>>>>>> conflict 1 of 1 ends\n",
+        );
+        let parts = parse(text).unwrap();
+        let Part::Conflict(hunk) = &parts[0] else {
+            panic!()
+        };
+        assert_eq!(hunk.sides[0].label, "side #1");
+        assert_eq!(resolve(&parts, &[Some(Choice::Side(0))]).unwrap(), "one");
+        // Typed text follows the file's CRLF endings.
+        let parts = parse("<<<<<<< a\r\nx\r\n=======\r\ny\r\n>>>>>>> b\r\n").unwrap();
+        assert_eq!(
+            resolve(&parts, &[Some(Choice::Custom("p\nq".into()))]).unwrap(),
+            "p\r\nq\r\n"
+        );
     }
 
     #[test]

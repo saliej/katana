@@ -26,6 +26,24 @@ pub(crate) struct ConflictEditor {
     pub loading: bool,
     pub error: Option<String>,
     pub request: u64,
+    /// Why there are no markers to show (a binary or deleted file).
+    pub note: Option<String>,
+    /// The file's size and time when it was read.
+    pub stamp: Option<(u64, std::time::SystemTime)>,
+    /// The file changed since it was read, with choices already made.
+    pub stale: bool,
+}
+
+/// What says whether a file changed: its size and modification time.
+fn file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// What the editor shows for a conflicted file.
+enum Loaded {
+    Parts(Vec<Part>),
+    Note(String),
 }
 
 impl ConflictEditor {
@@ -48,41 +66,89 @@ impl RepoView {
             .map(|f| f.path.clone())
     }
 
-    /// Load the selected conflicted file into the editor, unless it is
-    /// already there with choices made.
+    /// Load the selected conflicted file into the editor. A file that
+    /// changed since it was read is read again, unless choices were made
+    /// (then saving is refused until it is reloaded).
     pub(crate) fn ensure_conflict_editor(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.selected_conflict() else {
             self.conflict = None;
             return;
         };
-        if self
-            .conflict
-            .as_ref()
-            .is_some_and(|c| c.path == path && (c.loading || c.choices.iter().any(Option::is_some)))
-        {
-            return;
+        let file = crate::vcs::checked_conflict_path(&self.repo.path, &path);
+        let stamp = file.as_ref().ok().and_then(|f| file_stamp(f));
+        if let Some(editor) = self.conflict.as_mut().filter(|c| c.path == path) {
+            if editor.loading || editor.stamp == stamp {
+                return;
+            }
+            if editor.choices.iter().any(Option::is_some) {
+                editor.stale = true;
+                return;
+            }
         }
+        self.reload_conflict(cx);
+    }
+
+    /// Read the selected conflicted file again, dropping any choices.
+    pub fn reload_conflict(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_conflict() else {
+            self.conflict = None;
+            return;
+        };
+        let file = crate::vcs::checked_conflict_path(&self.repo.path, &path);
+        let stamp = file.as_ref().ok().and_then(|f| file_stamp(f));
         self.conflict_request += 1;
         let request = self.conflict_request;
+        // Keep showing the file while it is read again.
+        let previous = self.conflict.take().filter(|c| c.path == path);
         self.conflict = Some(ConflictEditor {
             path: path.clone(),
-            parts: None,
-            choices: Vec::new(),
-            editors: Vec::new(),
+            parts: previous.as_ref().and_then(|c| c.parts.clone()),
+            choices: previous
+                .as_ref()
+                .map(|c| vec![None; c.choices.len()])
+                .unwrap_or_default(),
+            editors: previous
+                .as_ref()
+                .map(|c| vec![None; c.editors.len()])
+                .unwrap_or_default(),
             loading: true,
             error: None,
             request,
+            note: None,
+            stamp,
+            stale: false,
         });
-        let file = crate::vcs::checked_conflict_path(&self.repo.path, &path);
         cx.spawn(async move |this, cx| {
-            let parsed = cx
+            let loaded = cx
                 .background_spawn(async move {
-                    let bytes = std::fs::read(file?).map_err(|e| e.to_string())?;
-                    Ok::<_, String>(
-                        String::from_utf8(bytes)
-                            .ok()
-                            .and_then(|text| conflict::parse(&text)),
-                    )
+                    let file = file?;
+                    let meta = std::fs::symlink_metadata(&file);
+                    if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Ok(Loaded::Note(
+                            "A symbolic link: choose a side for the whole file".to_string(),
+                        ));
+                    }
+                    if meta.as_ref().is_ok_and(|m| m.is_dir()) {
+                        return Ok(Loaded::Note(
+                            "A submodule: choose a side for the whole file".to_string(),
+                        ));
+                    }
+                    let Ok(bytes) = std::fs::read(&file) else {
+                        return Ok(Loaded::Note(
+                            "Deleted on one side: choose a side for the whole file".to_string(),
+                        ));
+                    };
+                    let Ok(text) = String::from_utf8(bytes) else {
+                        return Ok(Loaded::Note(
+                            "Not UTF-8 text: choose a side for the whole file".to_string(),
+                        ));
+                    };
+                    Ok::<_, String>(match conflict::parse(&text) {
+                        Some(parts) => Loaded::Parts(parts),
+                        None => Loaded::Note(
+                            "No conflict markers: choose a side for the whole file".to_string(),
+                        ),
+                    })
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -90,15 +156,23 @@ impl RepoView {
                     return;
                 };
                 editor.loading = false;
-                match parsed {
-                    Ok(parts) => {
-                        let count = parts.as_deref().map_or(0, conflict::conflict_count);
+                match loaded {
+                    Ok(Loaded::Parts(parts)) => {
+                        let count = conflict::conflict_count(&parts);
                         editor.choices = vec![None; count];
                         editor.editors = vec![None; count];
-                        editor.parts = parts.map(Rc::new);
+                        editor.parts = Some(Rc::new(parts));
                     }
-                    // A file the side deleted is not there to read.
-                    Err(_) => editor.parts = None,
+                    Ok(Loaded::Note(note)) => {
+                        editor.parts = None;
+                        editor.choices.clear();
+                        editor.editors.clear();
+                        editor.note = Some(note);
+                    }
+                    Err(err) => {
+                        editor.parts = None;
+                        editor.note = Some(err);
+                    }
                 }
                 cx.notify();
             })
@@ -160,6 +234,17 @@ impl RepoView {
 
     /// Write the resolved file and mark it resolved.
     pub fn save_conflict(&mut self, cx: &mut Context<Self>) {
+        if self.conflict.as_ref().is_some_and(|c| c.stale) {
+            if let Some(editor) = self.conflict.as_mut() {
+                editor.error =
+                    Some("The file changed outside Katana: reload it before saving".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        if self.busy(cx) {
+            return;
+        }
         let Some(editor) = self.conflict.as_ref() else {
             return;
         };
@@ -205,6 +290,9 @@ impl RepoView {
 
     /// Resolve the whole file with one side.
     pub fn take_conflict_side(&mut self, path: String, ours: bool, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
         self.conflict = None;
         let with = if ours {
             ResolveWith::Ours
@@ -228,10 +316,18 @@ impl RepoView {
         let Some(editor) = self.conflict.as_ref() else {
             return centered_text("Loading conflict...".to_string(), theme::CYAN);
         };
-        if editor.loading {
+        if editor.loading && editor.parts.is_none() {
             return centered_text("Loading conflict...".to_string(), theme::CYAN);
         }
         let path = editor.path.clone();
+        // jj takes a whole side only for two-sided conflicts.
+        let whole_file = kind == VcsKind::Git
+            || editor.parts.as_ref().is_none_or(|parts| {
+                parts.iter().all(|p| match p {
+                    Part::Conflict(hunk) => hunk.sides.len() <= 2,
+                    Part::Clean(_) => true,
+                })
+            });
         let side_name = |ix: usize| match (kind, ix) {
             (VcsKind::Git, 0) => "Ours".to_string(),
             (VcsKind::Git, 1) => "Theirs".to_string(),
@@ -264,31 +360,46 @@ impl RepoView {
                                 if total == 1 { "" } else { "s" }
                             )
                         }
-                        None => "No conflict markers: choose a side for the whole file".to_string(),
+                        None => editor.note.clone().unwrap_or_default(),
                     }),
             )
-            .child(
-                ui::pill_button(
-                    "conflict-take-ours",
-                    format!("Use {first} for File"),
-                    false,
-                    false,
+            .when(editor.stale, |el| {
+                el.child(
+                    ui::pill_button("conflict-reload", "Reload File", false, false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _window, cx| this.reload_conflict(cx)),
+                    ),
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.take_conflict_side(take_ours.clone(), true, cx)
-                })),
-            )
-            .child(
-                ui::pill_button(
-                    "conflict-take-theirs",
-                    format!("Use {second} for File"),
-                    false,
-                    false,
+            })
+            .when(whole_file, |el| {
+                el.child(
+                    ui::pill_button(
+                        "conflict-take-ours",
+                        format!("Use {first} for File"),
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _window, cx| {
+                            this.take_conflict_side(take_ours.clone(), true, cx)
+                        },
+                    )),
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.take_conflict_side(take_theirs.clone(), false, cx)
-                })),
-            );
+            })
+            .when(whole_file, |el| {
+                el.child(
+                    ui::pill_button(
+                        "conflict-take-theirs",
+                        format!("Use {second} for File"),
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _window, cx| {
+                            this.take_conflict_side(take_theirs.clone(), false, cx)
+                        },
+                    )),
+                )
+            });
         if editor.parts.is_some() {
             let open = editor.open_count();
             toolbar = toolbar.child(
@@ -326,18 +437,22 @@ impl RepoView {
                     let head = if first { 0 } else { CONTEXT_LINES };
                     let tail = if last { 0 } else { CONTEXT_LINES };
                     if lines.len() > head + tail + 1 {
-                        body = body.child(code_lines(&lines[..head], theme::TEXT_DIM, None));
+                        if head > 0 {
+                            body = body.child(code_lines(&lines[..head], theme::TEXT_DIM, None));
+                        }
                         body = body.child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::TEXT_DIM))
                                 .child(format!("{} unchanged lines", lines.len() - head - tail)),
                         );
-                        body = body.child(code_lines(
-                            &lines[lines.len() - tail..],
-                            theme::TEXT_DIM,
-                            None,
-                        ));
+                        if tail > 0 {
+                            body = body.child(code_lines(
+                                &lines[lines.len() - tail..],
+                                theme::TEXT_DIM,
+                                None,
+                            ));
+                        }
                     } else {
                         body = body.child(code_lines(lines, theme::TEXT_DIM, None));
                     }

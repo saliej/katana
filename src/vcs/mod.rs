@@ -499,6 +499,17 @@ pub(crate) fn checked_conflict_path(root: &Path, path: &str) -> Result<PathBuf, 
     Ok(root.join(relative))
 }
 
+/// Write a resolved file, refusing to follow a symbolic link out of the
+/// repository.
+pub(crate) fn write_resolved(file: &Path, path: &str, text: &str) -> Result<(), String> {
+    if std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "`{path}` is a symbolic link: use one side for the whole file"
+        ));
+    }
+    std::fs::write(file, text).map_err(|e| format!("{path}: {e}"))
+}
+
 /// Operations only meaningful for Git repositories.
 #[derive(Clone, Debug)]
 pub enum GitOp {

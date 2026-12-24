@@ -592,7 +592,7 @@ pub fn run_shared(repo: &Repo, op: &SharedOp) -> Result<String, String> {
             match with {
                 // jj sees the file without markers when it next snapshots.
                 ResolveWith::Text(text) => {
-                    std::fs::write(&file, text).map_err(|e| format!("{path}: {e}"))?;
+                    write_resolved(&file, path, text)?;
                     jj_str(cwd, &["status"])
                 }
                 ResolveWith::Ours => jj_str(

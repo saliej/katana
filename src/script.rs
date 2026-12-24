@@ -479,7 +479,19 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                     );
                 }
             };
-            view.update(cx, |v, cx| v.choose_conflict(index, choice, cx));
+            let count = view.read(cx).conflict.as_ref().map_or(0, |c| c.choices.len());
+            if index >= count {
+                return err("no such conflict");
+            }
+            view.update(cx, |v, cx| v.choose_conflict(index, choice.clone(), cx));
+            let chosen = view
+                .read(cx)
+                .conflict
+                .as_ref()
+                .and_then(|c| c.choices.get(index).cloned().flatten());
+            if chosen.map(|c| c.name()) != Some(choice.name()) {
+                return err("that choice is not available for this conflict");
+            }
             ok(json!(rest))
         }
         "sidebar-filter" => {

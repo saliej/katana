@@ -1912,7 +1912,7 @@ impl RepoView {
         cx.emit(RepoEvent::Toast { message, is_error });
     }
 
-    fn busy(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn busy(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.loaded && self.loading {
             self.emit_toast("Waiting for repository status".to_string(), false, cx);
             return true;
