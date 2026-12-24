@@ -279,6 +279,16 @@ stored in `.git/config` (`git config --local`) or jj's per-repository config
   detected from the repository state and shown in a banner with **Continue**,
   **Skip** (rebase/cherry-pick/revert) and **Abort** (confirmed) actions after
   resolving conflicts.
+- **Conflict editor** (Git and jj): selecting a conflicted file in Local
+  Changes lists its conflicts with each side (and the base, with diff3 or
+  jj's markers); each is resolved with a side, both sides (either order),
+  the base, or text edited in place, then Save Resolution writes the file
+  and marks it resolved (`git add`; jj resolves it when it next snapshots).
+  "Use Ours/Theirs for File" (jj: Side 1/Side 2) takes one side for the
+  whole file, which also handles binary files and deleted-by-one-side
+  conflicts. Git's merge/diff3 markers and jj's diff, snapshot and git
+  marker styles are read; jj files conflicted only through the merged
+  parents are listed too.
 - **Tags panel**: create tags and delete tags (confirmation).
 - **Stashes** (Git): create, apply, pop, drop, clear all (confirmation).
 - **Blame overlay** for the selected working-tree file (`git blame
@@ -339,7 +349,7 @@ Supported commands:
 | Tabs / repos | `open <path>`, `open-dialog`, `clone <url> [dest]`, `init <path> [git\|jj]`, `close-tab [i]`, `tab <i>`, `tab-next`, `tab-prev` |
 | Navigation | `section <history\|changes\|branches\|remotes\|tags\|stashes>`, `select-commit <i\|id>`, `select-next`, `select-prev`, `select-file <i\|path>`, `filter <text>`, `search [text]`, `search-clear`, `compare <a..b\|a...b>`, `compare-clear` |
 | Composer | `message <text>`, `amend <on\|off>`, `commit`, `describe`, `jj-new`, `jj-squash`, `jj-undo` |
-| Files | `stage <path>`, `unstage <path>`, `stage-all`, `unstage-all`, `discard <path>`, `restore <path>` |
+| Files | `stage <path>`, `unstage <path>`, `stage-all`, `unstage-all`, `discard <path>`, `restore <path>`, `conflict-choose <n> <ours\|theirs\|side k\|both\|both-reversed\|base\|edit text>`, `conflict-save`, `conflict-take <ours\|theirs>` |
 | Remotes | `add-remote <name> <url>`, `remove-remote <name>`, `fetch-remote <name>`, `prune-remote <name>` |
 | Refs | `checkout <branch>`, `checkout-detached <rev>`, `edit <rev>`, `abandon <rev>`, `create-branch <name>`, `create-branch-at <name> <rev>`, `create-bookmark <name> [rev]`, `create-tag <name> [rev]`, `delete-tag <name>`, `duplicate <rev>`, `new-child <rev>`, `rebase-i <rev>`, `rebase-action <row> <pick\|reword\|squash\|fixup\|drop>`, `rebase-move <row> <up\|down>`, `rebase-message <row> <text>` |
 | History ops | `cherry-pick <rev>`, `revert <rev>`, `reset <rev> [soft\|mixed\|hard]`, `merge <rev>`, `rebase <rev>`, `continue-op`, `skip-op`, `abort-op` (`reset`/`rebase`/`abort-op` open a confirm dialog — follow with `dialog-confirm`) |
@@ -567,7 +577,7 @@ below tracks the remaining gaps honestly.
 | Stashes (push/apply/pop/drop/clear) | Done for Git; jj uses cherry-pick-style working copy instead |
 | Amend / commit | Done (message box + Amend toggle, Ctrl+Enter) |
 | Cherry-pick / Revert / Reset (soft/mixed/hard) | Done (all resets confirmed) |
-| Merge / Rebase | Merge and rebase done with in-progress banner, Continue, Skip (rebase/cherry-pick/revert) and confirmed Abort; no built-in conflict editor |
+| Merge / Rebase | Merge and rebase done with in-progress banner, Continue, Skip (rebase/cherry-pick/revert) and confirmed Abort; built-in conflict editor (Git and jj) |
 | Checkout commit (detached) | Done (Git); jj uses Edit |
 | Save patch | Done (`git show`/`jj diff` written to file). Applying patches and per-file export not yet |
 | Diff viewer | Done with line numbers/colors; no side-by-side or image diff |
@@ -678,12 +688,13 @@ cargo test
   URL userinfo is redacted in the command log, remotes panel/copy, script state
   and error messages. Only local mutations and `git status` take the per-repo
   command lock; read-only diffs/logs and fetch/push do not block the tab.
-- Advanced Git features not yet implemented (built-in conflict editor, submodules, worktrees, LFS, bisect, GitFlow, archives,
-  image diff, revision compare, preferences/themes) are
+- Advanced Git features not yet implemented (worktrees, LFS, bisect, GitFlow, archives,
+  image diff, preferences/themes) are
   tracked in the parity table above.
 - Jujutsu has no staging area; Katana presents jj's working-copy diff and
   describe/commit/new/squash/undo workflow instead of index operations.
 - Conflicted files/commits are surfaced in the UI and Git merge/rebase/
-  cherry-pick/revert can be continued or aborted from the banner; resolving
-  the conflicts themselves is done with an external editor/CLI.
+  cherry-pick/revert can be continued or aborted from the banner; conflicts
+  in the working copy are resolved in the conflict editor (jj conflicts in
+  other commits need `jj new`/`jj edit` onto them first).
 - No configuration file or persistence yet; tabs start fresh on each launch.

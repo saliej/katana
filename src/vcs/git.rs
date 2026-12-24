@@ -463,6 +463,55 @@ fn interactive_rebase(
     finish_rebase(cwd, result)
 }
 
+/// Resolve a conflicted file and mark it resolved (`git add`, or `git rm`
+/// when the chosen side deleted it).
+fn resolve_conflict(cwd: &Path, path: &str, with: &ResolveWith) -> Result<String, String> {
+    let file = checked_conflict_path(cwd, path)?;
+    let literal = |args: &[&str]| {
+        let mut full = vec!["--literal-pathspecs"];
+        full.extend_from_slice(args);
+        git_str(cwd, &full)
+    };
+    // The index's stages: "<mode> <id> <stage>\t<path>".
+    let stages = literal(&["ls-files", "-u", "--", path])?;
+    let stages: Vec<(String, String, String)> = stages
+        .lines()
+        .filter_map(|l| {
+            let (meta, _) = l.split_once('\t')?;
+            let mut fields = meta.split_whitespace();
+            Some((
+                fields.next()?.to_string(),
+                fields.next()?.to_string(),
+                fields.next()?.to_string(),
+            ))
+        })
+        .collect();
+    if stages.is_empty() {
+        return Err(format!("`{path}` is not conflicted"));
+    }
+    let side = match with {
+        ResolveWith::Text(text) => {
+            write_resolved(&file, path, text)?;
+            return literal(&["add", "--", path]);
+        }
+        ResolveWith::Ours => ("--ours", "2"),
+        ResolveWith::Theirs => ("--theirs", "3"),
+    };
+    match stages.iter().find(|(_, _, stage)| stage == side.1) {
+        // A submodule: record that side's commit.
+        Some((mode, id, _)) if mode == "160000" => {
+            let info = format!("160000,{id},{path}");
+            literal(&["update-index", "--cacheinfo", &info])
+        }
+        Some(_) => {
+            literal(&["checkout", side.0, "--", path])?;
+            literal(&["add", "--", path])
+        }
+        // That side deleted the file.
+        None => literal(&["rm", "--quiet", "--", path]),
+    }
+}
+
 fn detect_in_progress(cwd: &Path) -> Option<InProgressKind> {
     let raw = git_str(cwd, &["rev-parse", "--absolute-git-dir"]).ok()?;
     let dir = std::path::PathBuf::from(raw.trim());
@@ -1878,6 +1927,7 @@ pub fn run_shared(repo: &Repo, op: &SharedOp) -> Result<String, String> {
             validate_remote_url(url)?;
             git_str(cwd, &["remote", "add", "--", name.trim(), url.trim()])
         }
+        SharedOp::ResolveConflict { path, with } => resolve_conflict(cwd, path, with),
         SharedOp::RemoveRemote(name) => {
             validate_remote_name(name)?;
             git_str(cwd, &["remote", "remove", "--", name.trim()])

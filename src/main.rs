@@ -12,6 +12,10 @@ mod avatar;
 
 mod commit_panel;
 
+mod conflict;
+
+mod conflict_view;
+
 mod context_menu;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -152,8 +156,8 @@ fn main() {
              command-log, palette-open, palette-query, palette-select, palette-run, dialog-submit,\n\
              op-restore, op-revert, files-toggle, files-split, files-squash, push-dialog,
              push-option, search, search-clear, compare, compare-clear, rebase-i,
-             rebase-action, rebase-move, rebase-message, dialog-confirm, dialog-cancel,
-             dialog-remember, wait, state, quit.",
+             rebase-action, rebase-move, rebase-message, conflict-choose, conflict-save,
+             conflict-take, dialog-confirm, dialog-cancel, dialog-remember, wait, state, quit.",
             version::long()
         );
         return;

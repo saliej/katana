@@ -788,7 +788,9 @@ impl RepoView {
             );
         }
 
-        let diff_body: AnyElement = if let Some(diff) = file_diff {
+        let diff_body: AnyElement = if self.selected_conflict().is_some() {
+            self.render_conflict_editor(window, cx)
+        } else if let Some(diff) = file_diff {
             let lines = diff.lines.clone();
             let line_count = lines.len();
             // Per-hunk buttons where the file's hunks can be applied.

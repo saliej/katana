@@ -2814,6 +2814,259 @@ fn run_jj(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+fn file_status(tab: &Value, path: &str) -> Option<String> {
+    tab["files"]
+        .as_array()?
+        .iter()
+        .find(|f| f["path"] == path)
+        .and_then(|f| f["status"].as_str().map(str::to_string))
+}
+
+#[test]
+fn scripted_ui_resolves_git_conflicts() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    // file.txt: one conflict; two.txt: two conflicts, with a diff3 base.
+    let repo = temp_dir("resolve-git");
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "ui@test.local"]);
+    run_git(&repo, &["config", "user.name", "UI Test"]);
+    run_git(&repo, &["config", "merge.conflictStyle", "diff3"]);
+    let two = |b: &str, f: &str| format!("a\n{b}\nc\nd\ne\nx\ny\nz\nw\n{f}\ng\n");
+    std::fs::write(repo.join("file.txt"), "base\n").unwrap();
+    std::fs::write(repo.join("two.txt"), two("b", "f")).unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-qm", "Base"]);
+    run_git(&repo, &["switch", "-qc", "feature"]);
+    std::fs::write(repo.join("file.txt"), "feature\n").unwrap();
+    std::fs::write(repo.join("two.txt"), two("B-feature", "F-feature")).unwrap();
+    run_git(&repo, &["commit", "-qam", "Feature"]);
+    run_git(&repo, &["switch", "-q", "main"]);
+    std::fs::write(repo.join("file.txt"), "main\n").unwrap();
+    std::fs::write(repo.join("two.txt"), two("B-main", "F-main")).unwrap();
+    run_git(&repo, &["commit", "-qam", "Main"]);
+    let merge = git_cmd(&repo, &["merge", "feature"]).output().unwrap();
+    assert!(!merge.status.success(), "the merge should conflict");
+
+    let responses = run_ui_script(
+        "resolve-git",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                "section changes\n",
+                "select-file two.txt\n",
+                "wait\n",
+                "state\n",
+                // Saving with a conflict open is refused.
+                "conflict-choose 0 theirs\n",
+                "conflict-save\n",
+                "state\n",
+                "conflict-choose 1 edit F-both\n",
+                "conflict-save\n",
+                "wait\n",
+                "state\n",
+                // The other file, whole with one side.
+                "select-file file.txt\n",
+                "wait\n",
+                "state\n",
+                "conflict-take ours\n",
+                "wait\n",
+                "state\n",
+                "quit\n",
+            ),
+            repo = repo.display()
+        ),
+    );
+    assert!(
+        responses.iter().all(|r| r["ok"] == true),
+        "every command should succeed: {responses:?}"
+    );
+    let tabs = tab_states(&responses);
+    let conflict = &tabs[0]["conflict"];
+    assert_eq!(conflict["path"], "two.txt", "{conflict}");
+    assert_eq!(conflict["open"], 2);
+    let hunks = conflict["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0]["sides"][0], "HEAD");
+    assert_eq!(hunks[0]["sides"][1], "feature");
+    assert_eq!(hunks[0]["base"], true);
+    assert!(
+        tabs[1]["conflict"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("1 conflict still")),
+        "{}",
+        tabs[1]["conflict"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("two.txt")).unwrap(),
+        "a\nB-feature\nc\nd\ne\nx\ny\nz\nw\nF-both\ng\n"
+    );
+    assert_ne!(file_status(&tabs[2], "two.txt").as_deref(), Some("!"));
+    assert_eq!(tabs[3]["conflict"]["path"], "file.txt");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("file.txt")).unwrap(),
+        "main\n"
+    );
+    assert_eq!(
+        tabs[4]["files"]
+            .as_array()
+            .map(|f| f.iter().any(|f| f["status"] == "!")),
+        Some(false)
+    );
+    // Both are resolved in the index.
+    let unmerged = git_cmd(&repo, &["ls-files", "-u"]).output().unwrap();
+    assert!(
+        unmerged.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&unmerged.stdout)
+    );
+}
+
+#[test]
+fn scripted_ui_resolves_jj_conflicts() {
+    if !display_available() || !jj_available() {
+        eprintln!("skipping UI script test: no display server or jj");
+        return;
+    }
+    let repo = temp_dir("resolve-jj");
+    run_jj(&repo, &["git", "init", "--colocate"]);
+    std::fs::write(repo.join("f.txt"), "a\nb\nc\n").unwrap();
+    std::fs::write(repo.join("g.txt"), "base\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "base"]);
+    run_jj(&repo, &["bookmark", "create", "base", "-r", "@-"]);
+    std::fs::write(repo.join("f.txt"), "a\nB1\nc\n").unwrap();
+    std::fs::write(repo.join("g.txt"), "one\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "side1"]);
+    run_jj(&repo, &["new", "base"]);
+    std::fs::write(repo.join("f.txt"), "a\nB2\nc\n").unwrap();
+    std::fs::write(repo.join("g.txt"), "two\n").unwrap();
+    run_jj(&repo, &["commit", "-m", "side2"]);
+    run_jj(
+        &repo,
+        &[
+            "new",
+            "description(substring:side1)",
+            "description(substring:side2)",
+        ],
+    );
+
+    let responses = run_ui_script(
+        "resolve-jj",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                "section changes\n",
+                "select-file f.txt\n",
+                "wait\n",
+                "state\n",
+                "conflict-choose 0 both\n",
+                "conflict-save\n",
+                "wait\n",
+                "state\n",
+                "select-file g.txt\n",
+                "wait\n",
+                "conflict-take theirs\n",
+                "wait\n",
+                "state\n",
+                "quit\n",
+            ),
+            repo = repo.display()
+        ),
+    );
+    assert!(
+        responses.iter().all(|r| r["ok"] == true),
+        "every command should succeed: {responses:?}"
+    );
+    let tabs = tab_states(&responses);
+    // Both files are listed as conflicted, though unchanged from the
+    // merged parents.
+    assert_eq!(
+        file_status(&tabs[0], "f.txt").as_deref(),
+        Some("!"),
+        "{}",
+        tabs[0]["files"]
+    );
+    assert_eq!(file_status(&tabs[0], "g.txt").as_deref(), Some("!"));
+    let hunks = tabs[0]["conflict"]["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0]["base"], true);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("f.txt")).unwrap(),
+        "a\nB1\nB2\nc\n"
+    );
+    assert_ne!(file_status(&tabs[1], "f.txt").as_deref(), Some("!"));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("g.txt")).unwrap(),
+        "two\n"
+    );
+    assert_ne!(file_status(&tabs[2], "g.txt").as_deref(), Some("!"));
+}
+
+#[test]
+fn scripted_ui_resolves_a_git_delete_conflict_with_one_side() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = temp_dir("resolve-git-delete");
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "ui@test.local"]);
+    run_git(&repo, &["config", "user.name", "UI Test"]);
+    std::fs::write(repo.join("gone.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-qm", "Base"]);
+    run_git(&repo, &["switch", "-qc", "feature"]);
+    run_git(&repo, &["rm", "-q", "gone.txt"]);
+    run_git(&repo, &["commit", "-qm", "Delete"]);
+    run_git(&repo, &["switch", "-q", "main"]);
+    std::fs::write(repo.join("gone.txt"), "edited\n").unwrap();
+    run_git(&repo, &["commit", "-qam", "Edit"]);
+    assert!(
+        !git_cmd(&repo, &["merge", "feature"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let responses = run_ui_script(
+        "resolve-git-delete",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                "section changes\n",
+                "select-file gone.txt\n",
+                "wait\n",
+                "state\n",
+                "conflict-take theirs\n",
+                "wait\n",
+                "state\n",
+                "quit\n",
+            ),
+            repo = repo.display()
+        ),
+    );
+    assert!(
+        responses.iter().all(|r| r["ok"] == true),
+        "every command should succeed: {responses:?}"
+    );
+    let tabs = tab_states(&responses);
+    assert_eq!(
+        tabs[0]["conflict"]["markers"], false,
+        "{}",
+        tabs[0]["conflict"]
+    );
+    // Theirs deleted it.
+    assert!(!repo.join("gone.txt").exists());
+    let unmerged = git_cmd(&repo, &["ls-files", "-u"]).output().unwrap();
+    assert!(unmerged.stdout.is_empty());
+}
+
 /// Runs a script of history searches against `repo` and returns the states.
 fn run_search_script(repo: &Path, tag: &str, searches: &[&str]) -> Vec<Value> {
     let config = temp_dir(&format!("{tag}-config"));

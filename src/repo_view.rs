@@ -619,6 +619,9 @@ pub struct RepoView {
     pub(crate) remote_tests: HashMap<String, crate::repo_settings::RemoteTest>,
     /// A background (automatic) fetch is running.
     pub(crate) background_fetch: bool,
+    /// The selected conflicted file's conflicts.
+    pub(crate) conflict: Option<crate::conflict_view::ConflictEditor>,
+    pub(crate) conflict_request: u64,
     /// The interactive rebase dialog's commits are loading.
     pub(crate) rebase_loading: bool,
     /// A search of the whole history (Enter in the filter box).
@@ -791,6 +794,8 @@ impl RepoView {
             search: None,
             compare: None,
             rebase_loading: false,
+            conflict: None,
+            conflict_request: 0,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -1705,6 +1710,7 @@ impl RepoView {
     ) {
         self.file_diff_request += 1;
         let request_id = self.file_diff_request;
+        self.ensure_conflict_editor(cx);
         let Some(path) = self.selected_file.clone() else {
             self.file_diff = None;
             self.file_diff_loading = false;
@@ -2595,7 +2601,7 @@ impl RepoView {
         cx.emit(RepoEvent::Toast { message, is_error });
     }
 
-    fn busy(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn busy(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.loaded && self.loading {
             self.emit_toast("Waiting for repository status".to_string(), false, cx);
             return true;
