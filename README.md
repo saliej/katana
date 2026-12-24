@@ -587,7 +587,7 @@ below tracks the remaining gaps honestly.
 | Git command logs | Done overlay (in-memory last 500 commands with output) |
 | Interactive rebase | Yes: reword, squash, fixup, reorder and drop (linear history) |
 | Reword / squash other commits | Partial: amend HEAD (Git), jj squash working copy (`jj squash`) |
-| Submodules | Not yet |
+| Submodules | Yes: list, initialize/update, open, reset to the recorded commit |
 | Worktrees | Not yet |
 | Archive | Not yet |
 | Assume unchanged / cleanup | Not yet |

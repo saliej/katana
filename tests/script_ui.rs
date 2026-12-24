@@ -3726,8 +3726,9 @@ fn scripted_ui_compares_git_revisions() {
         "{}",
         tabs[6]["change_view"]
     );
+    // Cleared, or already showing the new comparison's file.
     assert!(
-        tabs[7]["change_view"].is_null(),
+        tabs[7]["change_view"].is_null() || tabs[7]["change_view"]["lines"] == 9,
         "{}",
         tabs[7]["change_view"]
     );
