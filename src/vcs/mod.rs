@@ -517,11 +517,131 @@ pub enum GitOp {
     },
     Merge(String),
     Rebase(String),
+    /// Replay the commits after `base` (all of them when None) as `steps`
+    /// say, oldest first.
+    InteractiveRebase {
+        base: Option<String>,
+        steps: Vec<RebaseStep>,
+    },
     ContinueOperation(InProgressKind),
     AbortOperation(InProgressKind),
     SkipOperation(InProgressKind),
     /// Rewrite the commit-graph file (Repository Settings maintenance).
     WriteCommitGraph,
+}
+
+/// What an interactive rebase does with a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebaseAction {
+    Pick,
+    /// Keep it with a new message.
+    Reword,
+    /// Meld it into the commit before it, keeping both messages.
+    Squash,
+    /// Meld it into the commit before it, keeping that commit's message.
+    Fixup,
+    Drop,
+}
+
+impl RebaseAction {
+    pub const ALL: [RebaseAction; 5] = [
+        RebaseAction::Pick,
+        RebaseAction::Reword,
+        RebaseAction::Squash,
+        RebaseAction::Fixup,
+        RebaseAction::Drop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RebaseAction::Pick => "Pick",
+            RebaseAction::Reword => "Reword",
+            RebaseAction::Squash => "Squash",
+            RebaseAction::Fixup => "Fixup",
+            RebaseAction::Drop => "Drop",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RebaseAction::Pick => "pick",
+            RebaseAction::Reword => "reword",
+            RebaseAction::Squash => "squash",
+            RebaseAction::Fixup => "fixup",
+            RebaseAction::Drop => "drop",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        RebaseAction::ALL
+            .into_iter()
+            .find(|a| a.name() == name.trim().to_ascii_lowercase())
+    }
+
+    /// Melds into the commit before it.
+    pub fn melds(self) -> bool {
+        matches!(self, RebaseAction::Squash | RebaseAction::Fixup)
+    }
+}
+
+/// One commit of an interactive rebase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebaseStep {
+    pub id: String,
+    pub action: RebaseAction,
+    /// The new message, for `Reword`.
+    pub message: Option<String>,
+}
+
+/// Check the steps (oldest first) before running them.
+pub fn validate_rebase_steps(steps: &[RebaseStep]) -> Result<(), String> {
+    match steps.iter().find(|s| s.action != RebaseAction::Drop) {
+        Some(first) if first.action.melds() => {
+            return Err(format!(
+                "The oldest commit kept cannot be {}ed: there is no commit before it to meld into",
+                first.action.name()
+            ));
+        }
+        _ => {}
+    }
+    for step in steps {
+        if step.id.is_empty() || !step.id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("`{}` is not a commit id", step.id));
+        }
+        if step.action == RebaseAction::Reword
+            && step.message.as_deref().is_none_or(|m| m.trim().is_empty())
+        {
+            return Err("A reworded commit needs a message".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// The commits an interactive rebase from a commit can rewrite.
+#[derive(Clone, Debug)]
+pub struct RebasePlan {
+    /// The commit before the first one (None: from the root).
+    pub base: Option<String>,
+    /// Newest first, as in the history.
+    pub commits: Vec<RebaseCommit>,
+    /// How many of them are on a remote branch.
+    pub pushed: usize,
+    /// The branch being rewritten (None when HEAD is detached).
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RebaseCommit {
+    pub id: String,
+    pub short_id: String,
+    /// The full message.
+    pub message: String,
+}
+
+impl RebaseCommit {
+    pub fn summary(&self) -> &str {
+        self.message.lines().next().unwrap_or("")
+    }
 }
 
 /// Operations only meaningful for Jujutsu repositories.
@@ -1014,6 +1134,18 @@ fn command_timeout(policy: CommandPolicy) -> Option<Duration> {
 thread_local! {
     /// Commands on this thread are part of an operation (see `run_op`).
     static OPERATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Extra environment for commands on this thread (see `with_env`).
+    static EXTRA_ENV: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with `env` set for the commands it starts (over the defaults,
+/// such as `GIT_SEQUENCE_EDITOR`).
+pub(crate) fn with_env<T>(env: Vec<(String, String)>, f: impl FnOnce() -> T) -> T {
+    let previous = EXTRA_ENV.replace(env);
+    let result = f();
+    EXTRA_ENV.set(previous);
+    result
 }
 
 /// Run `f` as a user operation: a command that succeeds printing only to
@@ -1457,6 +1589,11 @@ fn execute_process_with_input(
         .env("JJ_EDITOR", "true")
         .env("EDITOR", "true")
         .env("VISUAL", "true");
+    EXTRA_ENV.with_borrow(|env| {
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+    });
     if policy.read_only && program == "git" {
         // Read-only git commands must not contend for index.lock with the
         // user's terminal commands.

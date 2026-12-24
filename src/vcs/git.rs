@@ -60,6 +60,187 @@ struct StatusInfo {
     files: Vec<ChangedFile>,
 }
 
+/// `text` quoted for the POSIX shell git runs editor commands with.
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// A path as the shell git runs commands with reads it (forward slashes
+/// also work for Git for Windows).
+fn sh_path(path: &Path) -> String {
+    sh_quote(&path.to_string_lossy().replace('\\', "/"))
+}
+
+/// The commits from `rev` to HEAD, for an interactive rebase.
+pub fn rebase_plan(repo: &Repo, rev: &str) -> Result<RebasePlan, String> {
+    validate_rev(rev)?;
+    let cwd = &repo.path;
+    if !has_head(cwd) {
+        return Err("There are no commits yet".to_string());
+    }
+    if let Some(kind) = detect_in_progress(cwd) {
+        return Err(format!("Finish the {} in progress first", kind.name()));
+    }
+    let from = git_str(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{commit}}", rev.trim()),
+        ],
+    )
+    .map(|id| id.trim().to_string())
+    .map_err(|_| format!("`{rev}` is not a commit"))?;
+    let short: String = from.chars().take(8).collect();
+    if git_str(cwd, &["merge-base", "--is-ancestor", &from, "HEAD"]).is_err() {
+        return Err(format!("{short} is not in the current branch"));
+    }
+    let base = git_str(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", &format!("{from}^")],
+    )
+    .ok()
+    .map(|id| id.trim().to_string());
+    let mut range = vec!["HEAD".to_string()];
+    if let Some(base) = &base {
+        range.push(format!("^{base}"));
+    }
+    let mut args: Vec<String> = [
+        "--no-pager",
+        "log",
+        "--no-show-signature",
+        "--topo-order",
+        "--no-color",
+        "--format=%H%x00%h%x00%P%x00%B%x1e",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(range.iter().cloned());
+    args.push("--".to_string());
+    let raw = git_owned(cwd, &args)?;
+    let mut commits = Vec::new();
+    for record in raw.split('\x1e') {
+        let record = record.trim_start_matches('\n');
+        if record.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = record.splitn(4, '\0').collect();
+        let [id, short_id, parents, message] = fields.as_slice() else {
+            continue;
+        };
+        if parents.split_whitespace().count() > 1 {
+            return Err(format!(
+                "{short_id} is a merge: interactive rebase works on a linear history"
+            ));
+        }
+        commits.push(RebaseCommit {
+            id: id.to_string(),
+            short_id: short_id.to_string(),
+            message: message.trim_end().to_string(),
+        });
+    }
+    if commits.len() > 300 {
+        return Err(format!(
+            "That is {} commits: rebase fewer at a time",
+            commits.len()
+        ));
+    }
+    // Commits on a remote branch need a force push once rewritten.
+    let mut unpushed: Vec<String> = vec!["rev-list".to_string(), "--count".to_string()];
+    unpushed.extend(range.iter().cloned());
+    unpushed.extend(["--not".to_string(), "--remotes".to_string()]);
+    let unpushed: usize = git_owned(cwd, &unpushed)
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(commits.len());
+    let branch = git_str(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    Ok(RebasePlan {
+        base,
+        pushed: commits.len().saturating_sub(unpushed),
+        commits,
+        branch,
+    })
+}
+
+/// The todo list for `steps` (oldest first). A reword is a pick followed by
+/// an amend with the message saved in `messages` (file paths by step).
+fn rebase_todo(steps: &[RebaseStep], message_files: &[Option<String>]) -> String {
+    let mut todo = String::new();
+    for (step, file) in steps.iter().zip(message_files) {
+        let command = match step.action {
+            RebaseAction::Reword => "pick",
+            action => action.name(),
+        };
+        todo.push_str(&format!("{command} {}\n", step.id));
+        if let Some(file) = file {
+            todo.push_str(&format!(
+                "exec git commit --amend --allow-empty --cleanup=strip --file={file}\n"
+            ));
+        }
+    }
+    todo
+}
+
+/// Remove an interactive rebase's files once it is over.
+fn finish_rebase(cwd: &Path, result: Result<String, String>) -> Result<String, String> {
+    if let Ok(dir) = git_str(cwd, &["rev-parse", "--absolute-git-dir"]) {
+        let git_dir = std::path::PathBuf::from(dir.trim());
+        if in_progress_at(&git_dir) != Some(InProgressKind::Rebase) {
+            let _ = std::fs::remove_dir_all(git_dir.join("katana-rebase"));
+        }
+    }
+    result
+}
+
+fn interactive_rebase(
+    cwd: &Path,
+    base: Option<&str>,
+    steps: &[RebaseStep],
+) -> Result<String, String> {
+    validate_rebase_steps(steps)?;
+    if let Some(base) = base {
+        validate_rev(base)?;
+    }
+    let git_dir = git_str(cwd, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = std::path::PathBuf::from(git_dir.trim());
+    // The todo and messages; they must outlast a rebase stopped by a
+    // conflict, so they live in the repository until the next one.
+    let dir = git_dir.join("katana-rebase");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut message_files = Vec::new();
+    for (ix, step) in steps.iter().enumerate() {
+        match (step.action, &step.message) {
+            (RebaseAction::Reword, Some(message)) => {
+                let path = dir.join(format!("message-{ix}"));
+                std::fs::write(&path, format!("{}\n", message.trim_end()))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                message_files.push(Some(sh_path(&path)));
+            }
+            _ => message_files.push(None),
+        }
+    }
+    let todo_path = dir.join("todo");
+    std::fs::write(&todo_path, rebase_todo(steps, &message_files))
+        .map_err(|e| format!("{}: {e}", todo_path.display()))?;
+    // git runs the sequence editor with the todo file's path: replace it.
+    let editor = format!("cp {}", sh_path(&todo_path));
+    let mut args = vec!["rebase", "--interactive", "--no-autosquash"];
+    match base {
+        Some(base) => args.push(base),
+        None => args.push("--root"),
+    }
+    let result = super::with_env(vec![("GIT_SEQUENCE_EDITOR".to_string(), editor)], || {
+        git_str(cwd, &args)
+    });
+    finish_rebase(cwd, result)
+}
+
 fn detect_in_progress(cwd: &Path) -> Option<InProgressKind> {
     let raw = git_str(cwd, &["rev-parse", "--absolute-git-dir"]).ok()?;
     let dir = std::path::PathBuf::from(raw.trim());
@@ -1552,22 +1733,23 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
             validate_rev(rev)?;
             git_str(cwd, &["rebase", rev.trim()])
         }
+        GitOp::InteractiveRebase { base, steps } => interactive_rebase(cwd, base.as_deref(), steps),
         GitOp::ContinueOperation(kind) => match kind {
             InProgressKind::Merge => git_str(cwd, &["merge", "--continue"]),
-            InProgressKind::Rebase => git_str(cwd, &["rebase", "--continue"]),
+            InProgressKind::Rebase => finish_rebase(cwd, git_str(cwd, &["rebase", "--continue"])),
             InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--continue"]),
             InProgressKind::Revert => git_str(cwd, &["revert", "--continue"]),
             InProgressKind::Am => git_str(cwd, &["am", "--continue"]),
         },
         GitOp::AbortOperation(kind) => match kind {
             InProgressKind::Merge => git_str(cwd, &["merge", "--abort"]),
-            InProgressKind::Rebase => git_str(cwd, &["rebase", "--abort"]),
+            InProgressKind::Rebase => finish_rebase(cwd, git_str(cwd, &["rebase", "--abort"])),
             InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--abort"]),
             InProgressKind::Revert => git_str(cwd, &["revert", "--abort"]),
             InProgressKind::Am => git_str(cwd, &["am", "--abort"]),
         },
         GitOp::SkipOperation(kind) => match kind {
-            InProgressKind::Rebase => git_str(cwd, &["rebase", "--skip"]),
+            InProgressKind::Rebase => finish_rebase(cwd, git_str(cwd, &["rebase", "--skip"])),
             InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--skip"]),
             InProgressKind::Revert => git_str(cwd, &["revert", "--skip"]),
             InProgressKind::Am => git_str(cwd, &["am", "--skip"]),
@@ -1592,6 +1774,36 @@ fn unstage_all(cwd: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_rebase_todos() {
+        let step = |id: &str, action, message: Option<&str>| RebaseStep {
+            id: id.to_string(),
+            action,
+            message: message.map(str::to_string),
+        };
+        let steps = [
+            step("aa", RebaseAction::Reword, Some("New")),
+            step("bb", RebaseAction::Fixup, None),
+            step("cc", RebaseAction::Drop, None),
+        ];
+        assert!(validate_rebase_steps(&steps).is_ok());
+        assert_eq!(
+            rebase_todo(&steps, &[Some("'/g/m 0'".to_string()), None, None]),
+            "pick aa\nexec git commit --amend --allow-empty --cleanup=strip --file='/g/m 0'\nfixup bb\ndrop cc\n"
+        );
+        assert!(validate_rebase_steps(&[step("aa", RebaseAction::Squash, None)]).is_err());
+        assert!(
+            validate_rebase_steps(&[
+                step("aa", RebaseAction::Drop, None),
+                step("bb", RebaseAction::Fixup, None)
+            ])
+            .is_err()
+        );
+        assert!(validate_rebase_steps(&[step("aa", RebaseAction::Reword, Some(" "))]).is_err());
+        assert!(validate_rebase_steps(&[step("-x", RebaseAction::Pick, None)]).is_err());
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
 
     #[test]
     fn cleanup_only_removes_expired_history_files() {

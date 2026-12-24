@@ -126,7 +126,7 @@ fn main() {
              abort-op, skip-op, duplicate, new-child, stash-push, stash-apply, stash-pop, stash-drop,\n\
              stash-clear, fetch, pull, push, blame, file-history (async; follow with wait),\n\
              command-log, palette-open, palette-query, palette-select, palette-run, dialog-submit,\n\
-             dialog-confirm, dialog-cancel, dialog-remember, wait, state, quit.",
+             rebase-i, rebase-action, rebase-move, rebase-message, dialog-confirm, dialog-cancel, dialog-remember, wait, state, quit.",
             version::long()
         );
         return;

@@ -443,6 +443,13 @@ pub enum RepoEvent {
     Prompt(PromptDialog),
     /// Open the Add Remote dialog for this tab.
     AddRemote(Entity<RepoView>),
+    /// Open the interactive rebase dialog, with `preset` (a commit and what
+    /// to do with it) already chosen.
+    InteractiveRebase {
+        tab: Entity<RepoView>,
+        plan: vcs::RebasePlan,
+        preset: Option<(String, vcs::RebaseAction)>,
+    },
 }
 
 impl EventEmitter<RepoEvent> for RepoView {}
@@ -521,6 +528,8 @@ pub struct RepoView {
     pub(crate) remote_tests: HashMap<String, crate::repo_settings::RemoteTest>,
     /// A background (automatic) fetch is running.
     pub(crate) background_fetch: bool,
+    /// The interactive rebase dialog's commits are loading.
+    pub(crate) rebase_loading: bool,
     pub(crate) last_auto_fetch: std::time::Instant,
     pub(crate) auto_fetch_failed: bool,
     _subscriptions: Vec<Subscription>,
@@ -613,6 +622,7 @@ impl RepoView {
             settings_page: None,
             remote_tests: HashMap::new(),
             background_fetch: false,
+            rebase_loading: false,
             last_auto_fetch: std::time::Instant::now(),
             auto_fetch_failed: false,
             _subscriptions: subscriptions,
@@ -1718,6 +1728,9 @@ impl RepoView {
             MenuAction::CherryPick(rev) => self.cherry_pick(rev, cx),
             MenuAction::Revert(rev) => self.revert_commit(rev, cx),
             MenuAction::SavePatch(rev) => self.prompt_save_patch(rev, cx),
+            MenuAction::InteractiveRebase { from, preset } => {
+                self.open_interactive_rebase(from, preset, cx)
+            }
             MenuAction::JjEdit(rev) => self.jj_edit(rev, cx),
             MenuAction::JjNewChild(rev) => self.new_child_commit(rev, cx),
             MenuAction::JjDuplicate(rev) => self.duplicate_commit(rev, cx),
@@ -2564,6 +2577,54 @@ impl RepoView {
             confirm_label: confirm_label.to_string(),
             kind: ConfirmKind::Reset { tab, rev, mode },
         }));
+    }
+
+    /// Load the commits from `from` to HEAD and open the interactive
+    /// rebase dialog.
+    pub fn open_interactive_rebase(
+        &mut self,
+        from: String,
+        preset: Option<(String, vcs::RebaseAction)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repo.kind != VcsKind::Git || self.busy(cx) {
+            return;
+        }
+        let repo = self.repo.clone();
+        self.rebase_loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { vcs::git::rebase_plan(&repo, &from) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.rebase_loading = false;
+                match result {
+                    Ok(plan) => cx.emit(RepoEvent::InteractiveRebase {
+                        tab: cx.entity(),
+                        plan,
+                        preset,
+                    }),
+                    Err(err) => this.emit_toast(err, true, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn interactive_rebase(
+        &mut self,
+        base: Option<String>,
+        steps: Vec<vcs::RebaseStep>,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_op(
+            "Interactive rebase",
+            Op::Git(GitOp::InteractiveRebase { base, steps }),
+            false,
+            cx,
+        );
     }
 
     pub fn request_rebase(&mut self, rev: String, label: String, cx: &mut Context<Self>) {
