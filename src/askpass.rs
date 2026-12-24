@@ -263,21 +263,30 @@ pub fn run_client(prompt: &str) -> i32 {
 /// Forget remembered answers when an operation's error says the
 /// credentials were refused.
 pub fn note_failure(error: &str) {
-    let lower = error.to_lowercase();
-    let refused = [
-        "authentication failed",
-        "invalid username or password",
-        "invalid credentials",
-        "permission denied",
-        "403",
-        "401",
-        "bad credentials",
-    ];
-    if refused.iter().any(|needle| lower.contains(needle))
+    if refused_credentials(error)
         && let Ok(mut remembered) = REMEMBERED.lock()
     {
         *remembered = None;
     }
+}
+
+/// Whether an error says the credentials were refused. HTTP codes count
+/// only as whole numbers, so a port such as 40363 in a URL does not.
+fn refused_credentials(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    let phrases = [
+        "authentication failed",
+        "invalid username or password",
+        "invalid credentials",
+        "permission denied",
+        "bad credentials",
+    ];
+    if phrases.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|number| number == "401" || number == "403")
 }
 
 fn remember_answer(prompt: &str, answer: &str) {
@@ -406,6 +415,19 @@ fn random_secret() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spots_refused_credentials() {
+        use super::refused_credentials;
+        assert!(refused_credentials("fatal: Authentication failed for 'x'"));
+        assert!(refused_credentials("The requested URL returned error: 403"));
+        assert!(refused_credentials("HTTP 401 Unauthorized"));
+        // A port is not a status code.
+        assert!(!refused_credentials(
+            "fatal: repository 'http://127.0.0.1:40363/repo.git/' not found"
+        ));
+        assert!(!refused_credentials("http://127.0.0.1:14013/x: not found"));
+    }
+
     use super::{PromptKind, constant_time_eq, is_secret_prompt, parse_request, prompt_kind};
 
     #[test]
