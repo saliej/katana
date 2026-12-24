@@ -352,8 +352,11 @@ pub struct Stash {
 
 #[derive(Clone, Debug)]
 pub struct OpEntry {
+    /// The full operation id (shown shortened).
     pub id: String,
     pub description: String,
+    /// When it ran, relative ("3 minutes ago").
+    pub ago: String,
 }
 
 #[derive(Clone, Debug)]
@@ -684,6 +687,11 @@ pub enum JjOp {
         rev: String,
         remote: Option<String>,
     },
+    /// Put the repository back as it was after operation `id`
+    /// (`jj op restore`, itself a new, undoable operation).
+    OpRestore(String),
+    /// Undo operation `id` alone, keeping the later ones (`jj op revert`).
+    OpRevert(String),
 }
 
 /// A repository operation. Shared operations are implemented by both

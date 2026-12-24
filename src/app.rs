@@ -1257,6 +1257,12 @@ impl KatanaApp {
             ConfirmKind::ResetSubmodule { tab, path } => {
                 tab.update(cx, |view, cx| view.reset_submodule(path, cx));
             }
+            ConfirmKind::JjOpRestore { tab, id } => {
+                tab.update(cx, |view, cx| view.jj_op_restore(id, cx));
+            }
+            ConfirmKind::JjOpRevert { tab, id } => {
+                tab.update(cx, |view, cx| view.jj_op_revert(id, cx));
+            }
             ConfirmKind::CloseRepo { tab } => {
                 if let Some(index) = self.tabs.iter().position(|t| t.view == tab) {
                     self.close_tab(index, cx);
@@ -2794,6 +2800,8 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | ConfirmKind::Rebase { tab, .. }
             | ConfirmKind::AbortOperation { tab, .. }
             | ConfirmKind::ResetSubmodule { tab, .. }
+            | ConfirmKind::JjOpRestore { tab, .. }
+            | ConfirmKind::JjOpRevert { tab, .. }
             | ConfirmKind::CloseRepo { tab } => tab == view,
             ConfirmKind::Quit => false,
         },
