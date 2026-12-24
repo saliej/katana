@@ -151,8 +151,8 @@ fn main() {
              stash-clear, fetch, pull, push, blame, file-history (async; follow with wait),\n\
              command-log, palette-open, palette-query, palette-select, palette-run, dialog-submit,\n\
              op-restore, op-revert, files-toggle, files-split, files-squash, push-dialog,
-             push-option, search, search-clear, dialog-confirm, dialog-cancel, dialog-remember,
-             wait, state, quit.",
+             push-option, search, search-clear, compare, compare-clear, dialog-confirm,
+             dialog-cancel, dialog-remember, wait, state, quit.",
             version::long()
         );
         return;

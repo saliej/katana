@@ -615,6 +615,75 @@ pub fn search_history(repo: &Repo, query: &HistoryQuery) -> Result<Vec<Commit>, 
     Ok(parse_commits(&raw, &working_copy))
 }
 
+/// The single commit a revset names.
+fn resolve_commit(cwd: &Path, rev: &str) -> Result<String, String> {
+    let out = jj_read(
+        cwd,
+        &[
+            "log",
+            "--no-graph",
+            "-n",
+            "2",
+            "-r",
+            rev,
+            "-T",
+            r#"commit_id ++ "\n""#,
+        ],
+    )?;
+    let ids: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+    match ids.as_slice() {
+        [id] => Ok(id.to_string()),
+        [] => Err(format!("`{rev}` names no revision")),
+        _ => Err(format!("`{rev}` names more than one revision")),
+    }
+}
+
+pub fn compare(repo: &Repo, spec: &CompareSpec) -> Result<Comparison, String> {
+    let working_copy = load_working_copy(&repo.path)?;
+    let base_id = resolve_commit(&repo.path, &spec.base)?;
+    let target_id = resolve_commit(&repo.path, &spec.target)?;
+    let from_id = if spec.branch_point {
+        // Criss-cross merges have several fork points: take the newest.
+        resolve_commit(
+            &repo.path,
+            &format!("latest(fork_point({base_id} | {target_id}))"),
+        )
+        .map_err(|_| {
+            format!(
+                "`{}` and `{}` have no common ancestor",
+                spec.base, spec.target
+            )
+        })?
+    } else {
+        base_id.clone()
+    };
+    let raw = jj_read(
+        &repo.path,
+        &[
+            "log",
+            "--no-graph",
+            "-n",
+            "600",
+            "-r",
+            &format!("{base_id}..{target_id}"),
+            "-T",
+            LOG_TEMPLATE,
+        ],
+    )?;
+    let commits = parse_commits(&raw, &working_copy);
+    let diff = jj_read(
+        &repo.path,
+        &["diff", "--from", &from_id, "--to", &target_id, "--git"],
+    )?;
+    Ok(Comparison {
+        base_id,
+        target_id,
+        from_id,
+        commits,
+        diff,
+    })
+}
+
 pub fn file_history(repo: &Repo, path: &str) -> Result<Vec<Commit>, String> {
     let working_copy = load_working_copy(&repo.path)?;
     let revset = format!("files({})", exact_file(path));

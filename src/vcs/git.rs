@@ -1314,6 +1314,85 @@ pub fn content_regex(text: &str) -> String {
     out
 }
 
+/// The commit a revision names (`rev` is checked not to be an option).
+fn resolve_commit(cwd: &Path, rev: &str) -> Result<String, String> {
+    git_str(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .map(|id| id.trim().to_string())
+    .map_err(|_| format!("`{rev}` is not a commit"))
+}
+
+pub fn compare(
+    repo: &Repo,
+    spec: &CompareSpec,
+    local_branches: &HashSet<String>,
+) -> Result<Comparison, String> {
+    let base_id = resolve_commit(&repo.path, &spec.base)?;
+    let target_id = resolve_commit(&repo.path, &spec.target)?;
+    let from_id = if spec.branch_point {
+        git_str(&repo.path, &["merge-base", &base_id, &target_id])
+            .map(|id| id.trim().to_string())
+            .map_err(|_| {
+                format!(
+                    "`{}` and `{}` have no common ancestor",
+                    spec.base, spec.target
+                )
+            })?
+    } else {
+        base_id.clone()
+    };
+    let range = format!("{base_id}..{target_id}");
+    let raw = git_str(
+        &repo.path,
+        &[
+            "--no-pager",
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--no-show-signature",
+            "--date-order",
+            "-n",
+            "600",
+            "--no-color",
+            LOG_FORMAT,
+            &range,
+            "--",
+        ],
+    )?;
+    let commits = parse_log_records(&raw, local_branches);
+    let diff = git_str(
+        &repo.path,
+        &[
+            "--no-pager",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--find-renames",
+            "--no-color",
+            &from_id,
+            &target_id,
+            "--",
+        ],
+    )?;
+    Ok(Comparison {
+        base_id,
+        target_id,
+        from_id,
+        commits,
+        diff,
+    })
+}
+
 /// `git log` over everything shown in the history, filtered by `query`.
 pub fn search_history(
     repo: &Repo,

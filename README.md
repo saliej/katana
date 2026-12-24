@@ -135,6 +135,14 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
   narrow it, combine, and take quoted values (`author:"Ann Lee" path:src/`).
   Matching is case-insensitive; up to 600 results, refreshed when the
   history changes.
+- **Compare**: "Compare with 'main'" on a branch, tag or bookmark shows
+  what it changed since it branched off the current branch; "Compare with
+  HEAD" (`@` in jj) on a commit, or "Compare..." / the palette's "Compare
+  revisions" with `base..target` (every difference) or `base...target`
+  (since the branch point), shows the commits in the target that are not in
+  the base, led by an All Changes row with the combined diff. The banner
+  shows the counts and Clear; the comparison follows the revisions as they
+  move.
 - Clicking a branch, remote branch or tag selects its commit in All Commits;
   double-clicking a local branch checks it out. Clicking a stash shows its
   changes (file list and diff) with Apply / Pop / Drop.
@@ -318,7 +326,7 @@ Supported commands:
 | Area | Commands |
 | --- | --- |
 | Tabs / repos | `open <path>`, `open-dialog`, `clone <url> [dest]`, `init <path> [git\|jj]`, `close-tab [i]`, `tab <i>`, `tab-next`, `tab-prev` |
-| Navigation | `section <history\|changes\|branches\|remotes\|tags\|stashes>`, `select-commit <i\|id>`, `select-next`, `select-prev`, `select-file <i\|path>`, `filter <text>`, `search [text]`, `search-clear` |
+| Navigation | `section <history\|changes\|branches\|remotes\|tags\|stashes>`, `select-commit <i\|id>`, `select-next`, `select-prev`, `select-file <i\|path>`, `filter <text>`, `search [text]`, `search-clear`, `compare <a..b\|a...b>`, `compare-clear` |
 | Composer | `message <text>`, `amend <on\|off>`, `commit`, `describe`, `jj-new`, `jj-squash`, `jj-undo` |
 | Files | `stage <path>`, `unstage <path>`, `stage-all`, `unstage-all`, `discard <path>`, `restore <path>` |
 | Remotes | `add-remote <name> <url>`, `remove-remote <name>`, `fetch-remote <name>`, `prune-remote <name>` |
@@ -554,7 +562,7 @@ below tracks the remaining gaps honestly.
 | Diff viewer | Done with line numbers/colors; no side-by-side or image diff |
 | Blame | Done overlay (`git blame --line-porcelain`, `jj file annotate`); no revision picker/goto-line |
 | File history | Done overlay (`git log --follow`, jj `files()`); jumps to commit on click |
-| Revision compare / branch diff | Not yet |
+| Revision compare / branch diff | Yes: two revisions (`a..b`) or since the branch point (`a...b`), commits and combined diff |
 | Git command logs | Done overlay (in-memory last 500 commands with output) |
 | Interactive rebase | Not yet (single-commit reset/revert/cherry-pick/rebase only) |
 | Reword / squash other commits | Partial: amend HEAD (Git), jj squash working copy (`jj squash`) |

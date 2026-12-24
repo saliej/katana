@@ -218,6 +218,7 @@ pub enum CmdId {
     BranchAt,
     TagAt,
     SavePatch,
+    Compare,
     StashApply,
     StashClear,
     DuplicateCommit,
@@ -275,7 +276,9 @@ impl PaletteCategory {
             NewBranch | NewBookmark | BranchAt | TagAt | CheckoutDetached | MergeCommit
             | RebaseOnto | CheckoutBranchAt(_) => PaletteCategory::Branches,
             GoHistory | GoChanges | GoStashes | GoRemotes | GoSettings | DockDetailsRight
-            | DockDetailsBottom | CommandLog | Blame | FileHistory | Help => PaletteCategory::Views,
+            | DockDetailsBottom | CommandLog | Blame | FileHistory | Help | Compare => {
+                PaletteCategory::Views
+            }
             OpenRepo | Clone | InitGit | InitJj | CloseTab | NextTab | PrevTab | SwitchTab(_)
             | Quit => PaletteCategory::Repos,
             _ => PaletteCategory::Git,
@@ -1197,6 +1200,11 @@ impl KatanaApp {
                     self.overlay = Some(Overlay::Prompt(reopen));
                 }
             }
+            PromptKind::Compare { tab } => {
+                if !tab.update(cx, |view, cx| view.compare_text(&value, cx)) {
+                    self.overlay = Some(Overlay::Prompt(reopen));
+                }
+            }
             PromptKind::NewBranch { tab } => {
                 if value.is_empty() {
                     self.push_toast("Branch name cannot be empty".to_string(), true, cx);
@@ -1861,7 +1869,7 @@ impl KatanaApp {
         let has_stashes = view
             .as_ref()
             .is_some_and(|v| !v.snapshot.stashes.is_empty());
-        let has_selected = view.as_ref().is_some_and(|v| v.selected_commit.is_some());
+        let has_selected = view.as_ref().is_some_and(|v| v.selected_rev().is_some());
         let has_file = view
             .as_ref()
             .is_some_and(|v| v.selected_file.is_some() && !v.snapshot.files.is_empty());
@@ -2201,6 +2209,14 @@ impl KatanaApp {
                 detail: "Write the commit's diff to a .patch file".into(),
                 shortcut: "",
                 enabled: has_selected,
+                context: None,
+            },
+            PaletteItem {
+                id: CmdId::Compare,
+                label: "Compare revisions…".into(),
+                detail: "Show the commits and changes between two revisions".into(),
+                shortcut: "",
+                enabled: has_tab,
                 context: None,
             },
             PaletteItem {
@@ -2591,7 +2607,7 @@ impl KatanaApp {
             }
             CmdId::EditSelected => {
                 if let Some(view) = active {
-                    let selected = view.read(cx).selected_commit.clone();
+                    let selected = view.read(cx).selected_rev();
                     if let Some(id) = selected {
                         view.update(cx, |view, cx| view.jj_edit(id, cx));
                     }
@@ -2747,6 +2763,19 @@ impl KatanaApp {
             CmdId::TagAt => {
                 if let Some((view, id)) = selected_commit(&active, cx) {
                     view.update(cx, |view, cx| view.prompt_new_tag(id, cx));
+                }
+            }
+            CmdId::Compare => {
+                if let Some(view) = active {
+                    view.update(cx, |view, cx| {
+                        // Start from the selected commit.
+                        let text = view
+                            .selected_rev()
+                            .and_then(|id| view.find_commit(&id).cloned())
+                            .map(|c| format!("{}..{}", view.compare_rev(&c), view.current_rev()))
+                            .unwrap_or_default();
+                        view.prompt_compare(text, cx)
+                    });
                 }
             }
             CmdId::SavePatch => {
@@ -2990,7 +3019,8 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
             | PromptKind::JjRebase { tab, .. }
             | PromptKind::SquashInto { tab, .. }
             | PromptKind::RenameBranch { tab, .. }
-            | PromptKind::SetUpstream { tab, .. } => tab == view,
+            | PromptKind::SetUpstream { tab, .. }
+            | PromptKind::Compare { tab } => tab == view,
             PromptKind::Init { .. } => false,
         },
         Overlay::AddRemote(dialog) => &dialog.tab == view,
@@ -3028,7 +3058,7 @@ fn selected_commit(
     cx: &App,
 ) -> Option<(Entity<RepoView>, String)> {
     let view = active.as_ref()?;
-    let id = view.read(cx).selected_commit.clone()?;
+    let id = view.read(cx).selected_rev()?;
     Some((view.clone(), id))
 }
 
@@ -3038,7 +3068,7 @@ fn selected_commit_full(
 ) -> Option<(Entity<RepoView>, String, String)> {
     let view = active.as_ref()?;
     let state = view.read(cx);
-    let id = state.selected_commit.clone()?;
+    let id = state.selected_rev()?;
     let short = state
         .snapshot
         .commits

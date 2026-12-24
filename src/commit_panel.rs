@@ -14,7 +14,7 @@ use crate::diff::{DiffFile, DiffLine};
 use crate::file_tree::{FileContent, TreeRow};
 use crate::repo_render::ref_badge;
 use crate::repo_sections::wrapped_diff_list;
-use crate::repo_view::RepoView;
+use crate::repo_view::{COMPARE_ROW, RepoView};
 use crate::settings::{DetailPosition, DetailTab, Settings, SplitId};
 use crate::theme;
 use crate::vcs::Commit;
@@ -46,7 +46,10 @@ impl RepoView {
             .filter(|d| d.commit_id == commit.id)
             .map(|d| d.files.len());
 
+        let all_changes = commit.id == COMPARE_ROW;
         let body = match tab {
+            DetailTab::Details if all_changes => self.render_compare_details(&commit, cx),
+            DetailTab::Files if all_changes => placeholder("Select a commit to browse its files"),
             DetailTab::Details => self.render_details_tab(&commit, cx),
             DetailTab::Changes => self.render_changes_tab(&commit, wide, cx),
             DetailTab::Files => self.render_files_tab(wide, cx),
@@ -174,6 +177,98 @@ impl RepoView {
     // ------------------------------------------------------------------
     // Details tab
     // ------------------------------------------------------------------
+
+    /// The Details tab of a comparison's All Changes row.
+    fn render_compare_details(&mut self, commit: &Commit, cx: &mut Context<Self>) -> AnyElement {
+        let Some((compare, result)) = self
+            .compare
+            .as_ref()
+            .and_then(|c| Some((c, c.result.as_ref()?)))
+        else {
+            return placeholder("Comparing...");
+        };
+        let rev = |id: &str, name: &str, key: &'static str, cx: &mut Context<Self>| {
+            let short: String = id.chars().take(8).collect();
+            let target = id.to_string();
+            let known =
+                self.find_commit(id).is_some() || self.snapshot.commits.iter().any(|c| c.id == id);
+            div()
+                .id(key)
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .child(div().text_color(rgb(theme::TEXT)).child(name.to_string()))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_color(rgb(theme::HASH))
+                        .child(short),
+                )
+                .when(known, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.text_color(rgb(theme::ACCENT_BRIGHT)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.show_in_history(target.clone(), cx)
+                        }))
+                })
+                .into_any_element()
+        };
+        let spec = &compare.spec;
+        let mut fields = div().flex().flex_col().gap(px(7.));
+        fields = fields.child(field(
+            "Base",
+            rev(&result.base_id, &spec.base, "compare-base", cx),
+        ));
+        fields = fields.child(field(
+            "Target",
+            rev(&result.target_id, &spec.target, "compare-target", cx),
+        ));
+        if spec.branch_point {
+            fields = fields.child(field(
+                "Since",
+                rev(&result.from_id, "branch point", "compare-from", cx),
+            ));
+        }
+        let count =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let (added, removed) = (result.added, result.removed);
+        fields = fields.child(field(
+            "Changes",
+            div()
+                .child(format!(
+                    "{}, {} (+{added} -{removed})",
+                    count(result.commit_count(), "commit", "commits"),
+                    count(result.files.len(), "file", "files"),
+                ))
+                .into_any_element(),
+        ));
+        let note = if spec.branch_point {
+            "What the target changed since it branched off the base."
+        } else {
+            "Every difference between the base and the target."
+        };
+        div()
+            .id("details-tab")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(14.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT))
+                    .child(commit.summary.clone()),
+            )
+            .child(fields)
+            .child(div().text_color(rgb(theme::TEXT_DIM)).child(note))
+            .into_any_element()
+    }
 
     fn render_details_tab(&mut self, commit: &Commit, cx: &mut Context<Self>) -> AnyElement {
         let detail = self
