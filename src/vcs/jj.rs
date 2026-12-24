@@ -592,7 +592,17 @@ pub fn compare(repo: &Repo, spec: &CompareSpec) -> Result<Comparison, String> {
     let base_id = resolve_commit(&repo.path, &spec.base)?;
     let target_id = resolve_commit(&repo.path, &spec.target)?;
     let from_id = if spec.branch_point {
-        resolve_commit(&repo.path, &format!("fork_point({base_id} | {target_id})"))?
+        // Criss-cross merges have several fork points: take the newest.
+        resolve_commit(
+            &repo.path,
+            &format!("latest(fork_point({base_id} | {target_id}))"),
+        )
+        .map_err(|_| {
+            format!(
+                "`{}` and `{}` have no common ancestor",
+                spec.base, spec.target
+            )
+        })?
     } else {
         base_id.clone()
     };

@@ -479,6 +479,8 @@ pub struct RepoView {
     pub(crate) detail_request: u64,
     /// Numbers whole-history searches, so a superseded one is ignored.
     search_request: u64,
+    /// Numbers comparisons, so a superseded one is ignored.
+    compare_request: u64,
     pub(crate) selected_file: Option<String>,
     /// Which of the selected file's changes are shown (Git: staged or not).
     pub(crate) selected_side: ChangeSide,
@@ -547,7 +549,8 @@ pub(crate) struct HistorySearch {
 }
 
 /// The id of the comparison's first row, which shows all its changes.
-pub(crate) const COMPARE_ROW: &str = "compare";
+/// (Not a valid git or jj revision, so it cannot be mistaken for one.)
+pub(crate) const COMPARE_ROW: &str = "(all changes)";
 
 /// Two revisions being compared.
 pub(crate) struct CompareState {
@@ -573,6 +576,9 @@ pub(crate) struct CompareResult {
     graph: Rc<Vec<GraphRow>>,
     pub lines: Rc<Vec<DiffLine>>,
     pub files: Rc<Vec<DiffFile>>,
+    /// Lines added and removed.
+    pub added: usize,
+    pub removed: usize,
 }
 
 impl CompareResult {
@@ -641,6 +647,7 @@ impl RepoView {
             detail_loading: false,
             detail_request: 0,
             search_request: 0,
+            compare_request: 0,
             selected_file: None,
             selected_side: ChangeSide::Unstaged,
             file_diff: None,
@@ -1000,9 +1007,7 @@ impl RepoView {
         }
 
         // A comparison follows the revisions it names.
-        if previous_history != history_fingerprint(&self.snapshot)
-            && self.compare.as_ref().is_some_and(|c| !c.loading)
-        {
+        if previous_history != history_fingerprint(&self.snapshot) && self.compare.is_some() {
             self.run_compare(cx);
         }
         // Rows outside the loaded history (comparison, search) stay selected.
@@ -1163,6 +1168,46 @@ impl RepoView {
             })
     }
 
+    /// The selected commit, unless it is a comparison's All Changes row.
+    pub(crate) fn selected_rev(&self) -> Option<String> {
+        self.selected_commit.clone().filter(|id| id != COMPARE_ROW)
+    }
+
+    /// Show a commit of the history, leaving a comparison if need be.
+    pub(crate) fn show_in_history(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.compare.is_some() && !self.visible_commits.iter().any(|c| c.id == id) {
+            self.compare = None;
+            self.recompute_filter(cx);
+        }
+        self.select_commit(id.clone(), cx);
+        if let Some(ix) = self.visible_commits.iter().position(|c| c.id == id) {
+            self.commit_scroll
+                .scroll_to_item(ix, ScrollStrategy::Center);
+        }
+    }
+
+    /// How a commit is named in a comparison: its change id in jj (which
+    /// follows rewrites) unless that is divergent, else its commit id.
+    pub(crate) fn compare_rev(&self, commit: &Commit) -> String {
+        match (&commit.change_id, self.repo.kind) {
+            (Some(change), VcsKind::Jj) if !self.is_divergent(change) => {
+                change.chars().take(12).collect()
+            }
+            (_, VcsKind::Jj) => commit.id.clone(),
+            (_, VcsKind::Git) => commit.short_id.clone(),
+        }
+    }
+
+    /// Whether several visible commits share a jj change id.
+    pub(crate) fn is_divergent(&self, change_id: &str) -> bool {
+        self.snapshot
+            .commits
+            .iter()
+            .filter(|c| c.change_id.as_deref() == Some(change_id))
+            .count()
+            > 1
+    }
+
     /// The revision that stands for the current state: HEAD, or jj's `@`.
     pub(crate) fn current_rev(&self) -> &'static str {
         match self.repo.kind {
@@ -1195,11 +1240,12 @@ impl RepoView {
             self.filter.update(cx, |ed, cx| ed.set_text("", cx));
         }
         self.section = Section::History;
-        let request = self.compare.as_ref().map_or(0, |c| c.request) + 1;
+        let request = 0;
         let previous_selection = match self.compare.take() {
             Some(previous) => previous.previous_selection,
             None => self.selected_commit.clone(),
         };
+        self.change_view = None;
         self.compare = Some(CompareState {
             spec: spec.clone(),
             label,
@@ -1217,12 +1263,13 @@ impl RepoView {
 
     /// (Re)load the comparison; a reload keeps showing the old result.
     fn run_compare(&mut self, cx: &mut Context<Self>) {
+        self.compare_request += 1;
+        let request = self.compare_request;
         let Some(compare) = self.compare.as_mut() else {
             return;
         };
-        compare.request += 1;
+        compare.request = request;
         compare.loading = true;
-        let request = compare.request;
         let spec = compare.spec.clone();
         let label = compare.label.clone();
         let repo = self.repo.clone();
@@ -1239,6 +1286,8 @@ impl RepoView {
                     let mut comparison = vcs::compare(&repo, &spec, &locals)?;
                     let lines = diff::parse_diff(&comparison.diff);
                     let files = diff::split_files(&lines);
+                    let count = |kind| lines.iter().filter(|l| l.kind == kind).count();
+                    let stats = (count(diff::DiffKind::Add), count(diff::DiffKind::Del));
                     let all = Commit {
                         id: COMPARE_ROW.to_string(),
                         short_id: String::new(),
@@ -1259,18 +1308,22 @@ impl RepoView {
                     let mut rows = vec![all];
                     rows.extend(std::mem::take(&mut comparison.commits));
                     let graph = diff::compute_subset_graph(&rows);
-                    Ok::<_, String>((comparison, rows, graph, lines, files))
+                    Ok::<_, String>((comparison, rows, graph, lines, files, stats))
                 })
                 .await
-                .map(|(comparison, rows, graph, lines, files)| CompareResult {
-                    base_id: comparison.base_id,
-                    target_id: comparison.target_id,
-                    from_id: comparison.from_id,
-                    rows: Rc::new(rows),
-                    graph: Rc::new(graph),
-                    lines: Rc::new(lines),
-                    files: Rc::new(files),
-                });
+                .map(
+                    |(comparison, rows, graph, lines, files, stats)| CompareResult {
+                        added: stats.0,
+                        removed: stats.1,
+                        base_id: comparison.base_id,
+                        target_id: comparison.target_id,
+                        from_id: comparison.from_id,
+                        rows: Rc::new(rows),
+                        graph: Rc::new(graph),
+                        lines: Rc::new(lines),
+                        files: Rc::new(files),
+                    },
+                );
             this.update(cx, |this, cx| {
                 let Some(compare) = this.compare.as_mut().filter(|c| c.request == request) else {
                     return;
@@ -1282,11 +1335,11 @@ impl RepoView {
                         compare.result = Some(result);
                         compare.error = None;
                     }
-                    Err(err) => {
-                        compare.result = None;
-                        compare.error = Some(err);
-                    }
+                    // A rerun keeps the last result under the error.
+                    Err(err) => compare.error = Some(err),
                 }
+                // The file shown belongs to the previous result.
+                this.change_view = None;
                 this.recompute_filter(cx);
                 // Open on All Changes; keep a commit the user picked.
                 let keep = !fresh
@@ -1313,9 +1366,12 @@ impl RepoView {
             return;
         };
         self.recompute_filter(cx);
-        let selection = compare
-            .previous_selection
-            .filter(|id| self.find_commit(id).is_some())
+        let in_history = |id: &String| self.snapshot.commits.iter().any(|c| &c.id == id);
+        let selection = self
+            .selected_commit
+            .clone()
+            .filter(in_history)
+            .or_else(|| compare.previous_selection.filter(in_history))
             .or_else(|| self.snapshot.commits.first().map(|c| c.id.clone()));
         self.selected_commit = None;
         self.commit_detail = None;
@@ -1327,8 +1383,13 @@ impl RepoView {
 
     /// Search the whole history for the filter box's text (Enter).
     pub fn start_search(&mut self, cx: &mut Context<Self>) {
-        self.clear_compare(cx);
         let text = self.filter.read(cx).text().trim().to_string();
+        if self.compare.is_some() {
+            if text.is_empty() {
+                return;
+            }
+            self.clear_compare(cx);
+        }
         if vcs::HistoryQuery::parse(&text).is_none() {
             self.search = None;
             self.recompute_filter(cx);
@@ -1753,9 +1814,10 @@ impl RepoView {
         };
         self.section = Section::History;
         if !self.visible_commits.iter().any(|c| c.id == id) {
-            // Hidden by the commit filter or a search: clear it so the
-            // commit shows.
+            // Hidden by the commit filter, a search or a comparison: clear
+            // it so the commit shows.
             self.search = None;
+            self.compare = None;
             self.filter
                 .update(cx, |ed, cx| ed.set_text(String::new(), cx));
             self.recompute_filter(cx);
@@ -2056,12 +2118,14 @@ impl RepoView {
                 .find(|c| c.is_working_copy)
                 .map(|c| c.id.clone()),
         };
+        let compare_rev = self.compare_rev(&commit);
         let entries = crate::context_menu::commit_menu(
             &commit,
             &MenuContext {
                 kind: self.repo.kind,
                 current_branch: current_branch.as_deref(),
                 head_id: head_id.as_deref(),
+                compare_rev: &compare_rev,
             },
         );
         self.context_menu = Some(ContextMenuState {
@@ -3155,10 +3219,7 @@ impl RepoView {
 
     pub fn prompt_new_bookmark(&mut self, cx: &mut Context<Self>) {
         let tab = cx.entity();
-        let rev = self
-            .selected_commit
-            .clone()
-            .unwrap_or_else(|| "@".to_string());
+        let rev = self.selected_rev().unwrap_or_else(|| "@".to_string());
         let short_rev: String = rev.chars().take(8).collect();
         let input = cx.new(|cx| Editor::new("bookmark-name", false, cx));
         cx.emit(RepoEvent::Prompt(PromptDialog {

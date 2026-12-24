@@ -1101,8 +1101,7 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                 .map(str::to_string)
                 .unwrap_or_else(|| {
                     view.read(cx)
-                        .selected_commit
-                        .clone()
+                        .selected_rev()
                         .unwrap_or_else(|| "@".to_string())
                 });
             if name.is_empty() {

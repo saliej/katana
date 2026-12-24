@@ -190,7 +190,8 @@ impl RepoView {
         let rev = |id: &str, name: &str, key: &'static str, cx: &mut Context<Self>| {
             let short: String = id.chars().take(8).collect();
             let target = id.to_string();
-            let known = self.find_commit(id).is_some();
+            let known =
+                self.find_commit(id).is_some() || self.snapshot.commits.iter().any(|c| c.id == id);
             div()
                 .id(key)
                 .flex()
@@ -207,7 +208,7 @@ impl RepoView {
                     el.cursor_pointer()
                         .hover(|s| s.text_color(rgb(theme::ACCENT_BRIGHT)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            this.select_commit(target.clone(), cx)
+                            this.show_in_history(target.clone(), cx)
                         }))
                 })
                 .into_any_element()
@@ -230,9 +231,7 @@ impl RepoView {
         }
         let count =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        let lines_of = |kind| result.lines.iter().filter(|l| l.kind == kind).count();
-        let added = lines_of(crate::diff::DiffKind::Add);
-        let removed = lines_of(crate::diff::DiffKind::Del);
+        let (added, removed) = (result.added, result.removed);
         fields = fields.child(field(
             "Changes",
             div()

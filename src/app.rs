@@ -1554,7 +1554,7 @@ impl KatanaApp {
         let has_stashes = view
             .as_ref()
             .is_some_and(|v| !v.snapshot.stashes.is_empty());
-        let has_selected = view.as_ref().is_some_and(|v| v.selected_commit.is_some());
+        let has_selected = view.as_ref().is_some_and(|v| v.selected_rev().is_some());
         let has_file = view
             .as_ref()
             .is_some_and(|v| v.selected_file.is_some() && !v.snapshot.files.is_empty());
@@ -2268,7 +2268,7 @@ impl KatanaApp {
             }
             CmdId::EditSelected => {
                 if let Some(view) = active {
-                    let selected = view.read(cx).selected_commit.clone();
+                    let selected = view.read(cx).selected_rev();
                     if let Some(id) = selected {
                         view.update(cx, |view, cx| view.jj_edit(id, cx));
                     }
@@ -2406,15 +2406,9 @@ impl KatanaApp {
                     view.update(cx, |view, cx| {
                         // Start from the selected commit.
                         let text = view
-                            .selected_commit
-                            .as_deref()
-                            .filter(|id| *id != crate::repo_view::COMPARE_ROW)
-                            .and_then(|id| view.find_commit(id))
-                            .map(|c| {
-                                let rev = c.change_id.as_deref().unwrap_or(&c.id);
-                                let short: String = rev.chars().take(8).collect();
-                                format!("{short}..{}", view.current_rev())
-                            })
+                            .selected_rev()
+                            .and_then(|id| view.find_commit(&id).cloned())
+                            .map(|c| format!("{}..{}", view.compare_rev(&c), view.current_rev()))
                             .unwrap_or_default();
                         view.prompt_compare(text, cx)
                     });
@@ -2678,11 +2672,7 @@ fn selected_commit(
     cx: &App,
 ) -> Option<(Entity<RepoView>, String)> {
     let view = active.as_ref()?;
-    let id = view
-        .read(cx)
-        .selected_commit
-        .clone()
-        .filter(|id| id != crate::repo_view::COMPARE_ROW)?;
+    let id = view.read(cx).selected_rev()?;
     Some((view.clone(), id))
 }
 
@@ -2692,7 +2682,7 @@ fn selected_commit_full(
 ) -> Option<(Entity<RepoView>, String, String)> {
     let view = active.as_ref()?;
     let state = view.read(cx);
-    let id = state.selected_commit.clone()?;
+    let id = state.selected_rev()?;
     let short = state
         .snapshot
         .commits

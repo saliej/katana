@@ -64,10 +64,11 @@ pub enum MenuAction {
     PromptCompare(String),
 }
 
-/// "Compare with ..." for a revision, and "Compare..." to type a range.
+/// "Compare with ..." for a revision (`rev`), and "Compare..." to type a
+/// range. `current_rev` names the current branch or HEAD, shown as
+/// `current`.
 fn compare_entries(
     rev: &str,
-    short: &str,
     current_rev: &str,
     current: &str,
     is_current: bool,
@@ -83,25 +84,25 @@ fn compare_entries(
                     base: rev.to_string(),
                     target: current_rev.to_string(),
                     branch_point: false,
-                    label: format!("{short}..{current}"),
+                    label: format!("{rev}..{current}"),
                 },
             )
         },
         MenuEntry::item(
             "Compare...",
-            MenuAction::PromptCompare(format!("{short}..{current_rev}")),
+            MenuAction::PromptCompare(format!("{rev}..{current}")),
         ),
     ]
 }
 
-/// "Compare 'current' with 'name'": what `name` changed since it branched
-/// off the current branch.
-fn branch_compare_entry(name: &str, current_rev: &str, current: &str) -> MenuEntry {
+/// "Compare with 'current'" on a ref: what `name` (`target`, its full
+/// name) changed since it branched off the current branch.
+fn branch_compare_entry(target: &str, name: &str, current_rev: &str, current: &str) -> MenuEntry {
     MenuEntry::item(
         format!("Compare with '{current}'"),
         MenuAction::Compare {
             base: current_rev.to_string(),
-            target: name.to_string(),
+            target: target.to_string(),
             branch_point: true,
             label: format!("{current}...{name}"),
         },
@@ -182,12 +183,14 @@ pub struct MenuContext<'a> {
     pub current_branch: Option<&'a str>,
     /// The commit HEAD points at (git) or the working-copy commit (jj).
     pub head_id: Option<&'a str>,
+    /// How to name the commit in a comparison (see `RepoView::compare_rev`).
+    pub compare_rev: &'a str,
 }
 
 pub fn commit_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     match ctx.kind {
         VcsKind::Git => git_menu(commit, ctx),
-        VcsKind::Jj => jj_menu(commit),
+        VcsKind::Jj => jj_menu(commit, ctx),
     }
 }
 
@@ -202,6 +205,10 @@ pub struct SidebarMenuContext<'a> {
 /// The right-click menu of a sidebar row; empty when it has none.
 pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEntry> {
     let current = ctx.current_branch.unwrap_or("HEAD");
+    // The current branch by its full name, so a tag cannot shadow it.
+    let current_rev = ctx
+        .current_branch
+        .map_or("HEAD".to_string(), |b| format!("refs/heads/{b}"));
     let copy = |label: &str, what: &'static str, text: &str| {
         MenuEntry::item(
             label,
@@ -273,7 +280,7 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             entries.extend(merge_and_rebase(name));
             entries.extend([
                 MenuEntry::Separator,
-                branch_compare_entry(name, "HEAD", current),
+                branch_compare_entry(&format!("refs/heads/{name}"), name, &current_rev, current),
                 MenuEntry::Separator,
                 MenuEntry::item(
                     format!("New Branch from '{name}'..."),
@@ -294,7 +301,7 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             entries.extend(merge_and_rebase(name));
             entries.extend([
                 MenuEntry::Separator,
-                branch_compare_entry(name, "HEAD", current),
+                branch_compare_entry(&format!("refs/remotes/{name}"), name, &current_rev, current),
                 MenuEntry::Separator,
                 copy("Copy Branch Name", "branch name", name),
             ]);
@@ -304,7 +311,7 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             MenuEntry::Header(name.clone()),
             MenuEntry::item("New Change Here", MenuAction::CheckoutBranch(name.clone())),
             MenuEntry::Separator,
-            branch_compare_entry(name, "@", "@"),
+            branch_compare_entry(name, name, "@", "@"),
             MenuEntry::Separator,
             MenuEntry::item("Delete...", MenuAction::RequestDeleteBranch(name.clone())),
             MenuEntry::Separator,
@@ -314,7 +321,7 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
             MenuEntry::Header(name.clone()),
             MenuEntry::item("New Change Here", MenuAction::CheckoutBranch(name.clone())),
             MenuEntry::Separator,
-            branch_compare_entry(name, "@", "@"),
+            branch_compare_entry(name, name, "@", "@"),
             MenuEntry::Separator,
             copy("Copy Bookmark Name", "bookmark name", name),
         ],
@@ -351,10 +358,15 @@ pub fn sidebar_menu(item: &SidebarItem, ctx: &SidebarMenuContext) -> Vec<MenuEnt
                     MenuAction::CheckoutCommit(name.clone()),
                 ));
                 entries.push(MenuEntry::Separator);
-                entries.push(branch_compare_entry(name, "HEAD", current));
+                entries.push(branch_compare_entry(
+                    &format!("refs/tags/{name}"),
+                    name,
+                    &current_rev,
+                    current,
+                ));
                 entries.push(MenuEntry::Separator);
             } else {
-                entries.push(branch_compare_entry(name, "@", "@"));
+                entries.push(branch_compare_entry(name, name, "@", "@"));
                 entries.push(MenuEntry::Separator);
             }
             entries.push(MenuEntry::item(
@@ -536,7 +548,16 @@ fn git_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
         MenuAction::SavePatch(id.clone()),
     ));
     entries.push(MenuEntry::Separator);
-    entries.extend(compare_entries(&id, &short, "HEAD", current, is_head));
+    // A branch is compared by its full name, so a tag cannot shadow it.
+    let current_rev = ctx
+        .current_branch
+        .map_or("HEAD".to_string(), |b| format!("refs/heads/{b}"));
+    entries.extend(compare_entries(
+        ctx.compare_rev,
+        &current_rev,
+        current,
+        is_head,
+    ));
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(
         "Copy Commit SHA",
@@ -555,7 +576,7 @@ fn git_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     entries
 }
 
-fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
+fn jj_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     for r in &commit.refs {
         let name = r.name.clone();
@@ -651,12 +672,8 @@ fn jj_menu(commit: &Commit) -> Vec<MenuEntry> {
         MenuAction::SavePatch(id.clone()),
     ));
     entries.push(MenuEntry::Separator);
-    // The change id follows the change through rewrites.
-    let rev = commit.change_id.clone().unwrap_or_else(|| id.clone());
-    let short: String = rev.chars().take(8).collect();
     entries.extend(compare_entries(
-        &rev,
-        &short,
+        ctx.compare_rev,
         "@",
         "@",
         commit.is_working_copy,
@@ -742,6 +759,7 @@ mod tests {
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("ffff"),
+            compare_rev: "abc1234",
         };
         let menu = commit_menu(&c, &ctx);
         let top = labels(&menu);
@@ -792,6 +810,7 @@ mod tests {
             kind: VcsKind::Git,
             current_branch: Some("main"),
             head_id: Some("abc"),
+            compare_rev: "abc1234",
         };
         let menu = commit_menu(&c, &ctx);
         let merge = find_action(&menu, &["Merge into 'main'"]).unwrap();
@@ -804,6 +823,7 @@ mod tests {
             kind: VcsKind::Git,
             current_branch: None,
             head_id: None,
+            compare_rev: "abc1234",
         };
         assert!(find_action(&commit_menu(&c, &ctx), &["Reset 'HEAD' to Here"]).is_some());
     }
@@ -868,6 +888,7 @@ mod tests {
             kind: VcsKind::Jj,
             current_branch: None,
             head_id: None,
+            compare_rev: "abc1234",
         };
         let menu = commit_menu(&c, &ctx);
         assert_eq!(

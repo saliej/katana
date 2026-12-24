@@ -1111,8 +1111,8 @@ fn classify_command(program: &str, args: &[String]) -> CommandPolicy {
             },
             Some("diff") | Some("log") | Some("show") | Some("blame") | Some("rev-parse")
             | Some("show-ref") | Some("for-each-ref") | Some("cat-file") | Some("ls-tree")
-            | Some("rev-list") | Some("describe") | Some("version") | Some("help")
-            | Some("check-ignore") | Some("ls-files") => read_policy,
+            | Some("rev-list") | Some("merge-base") | Some("describe") | Some("version")
+            | Some("help") | Some("check-ignore") | Some("ls-files") => read_policy,
             Some("branch") => {
                 let listing = args.iter().any(|a| {
                     a == "--format" || a.starts_with("--format=") || a == "-l" || a == "--list"

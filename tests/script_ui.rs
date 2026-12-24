@@ -2745,7 +2745,7 @@ fn scripted_ui_compares_git_revisions() {
         run_git(&repo, &["commit", "-qm", &format!("F{n}")]);
     }
     run_git(&repo, &["checkout", "-q", "main"]);
-    std::fs::write(repo.join("main.txt"), "main\n").unwrap();
+    std::fs::write(repo.join("main.txt"), "a\nb\nc\n").unwrap();
     run_git(&repo, &["add", "main.txt"]);
     run_git(&repo, &["commit", "-qm", "Main moves on"]);
     let base = git_rev(&repo, "main~1");
@@ -2780,6 +2780,21 @@ fn scripted_ui_compares_git_revisions() {
                 "wait\n",
                 "state\n",
                 "compare --output=x\n",
+                // The Changes tab follows a new comparison.
+                "detail-tab changes\n",
+                "compare main...feature\n",
+                "wait\n",
+                "select-change 0\n",
+                "state\n",
+                "compare main~1..main\n",
+                "wait\n",
+                "state\n",
+                "select-change 0\n",
+                "state\n",
+                // The All Changes row is not a commit for other commands.
+                "palette-open\n",
+                "palette-query selected commit\n",
+                "state\n",
                 "quit\n",
             ),
             repo = repo.display()
@@ -2788,6 +2803,35 @@ fn scripted_ui_compares_git_revisions() {
     let failed: Vec<&Value> = responses.iter().filter(|r| r["ok"] != true).collect();
     assert_eq!(failed.len(), 1, "only the option is refused: {responses:?}");
     let tabs = tab_states(&responses);
+    let palette = responses
+        .iter()
+        .rev()
+        .find_map(|r| r["result"]["overlay"]["items"].as_array())
+        .expect("palette state");
+    assert!(!palette.is_empty());
+    assert!(
+        palette
+            .iter()
+            .filter(|item| item["label"].as_str().unwrap().contains("selected commit"))
+            .all(|item| item["enabled"] == false),
+        "{palette:?}"
+    );
+    // A new comparison's first file, not the previous one's.
+    assert_eq!(
+        tabs[6]["change_view"]["lines"], 7,
+        "{}",
+        tabs[6]["change_view"]
+    );
+    assert!(
+        tabs[7]["change_view"].is_null(),
+        "{}",
+        tabs[7]["change_view"]
+    );
+    assert_eq!(
+        tabs[8]["change_view"]["lines"], 9,
+        "{}",
+        tabs[8]["change_view"]
+    );
 
     // Since the branch point: the feature's commits and file only.
     let since = &tabs[0];
@@ -2799,7 +2843,11 @@ fn scripted_ui_compares_git_revisions() {
     assert_eq!(since["compare"]["from_id"], base.as_str());
     assert_eq!(strings(&since["compare"]["files"]), vec!["feature.txt"]);
     // All Changes is selected and shows the combined diff.
-    assert_eq!(since["selected_commit"], "compare", "{}", since["compare"]);
+    assert_eq!(
+        since["selected_commit"], "(all changes)",
+        "{}",
+        since["compare"]
+    );
     assert_eq!(since["detail_files"][0]["path"], "feature.txt");
 
     // Two dots: every difference, so main's own file shows too.
@@ -2904,7 +2952,7 @@ fn scripted_ui_compares_jj_revisions() {
         );
         assert_eq!(tab["compare"]["from_id"], base.as_str());
         assert_eq!(strings(&tab["compare"]["files"]), vec!["feature.txt"]);
-        assert_eq!(tab["selected_commit"], "compare");
+        assert_eq!(tab["selected_commit"], "(all changes)");
     }
     assert_eq!(tabs[1]["compare"]["label"], "@...feature");
 }
