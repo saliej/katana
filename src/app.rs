@@ -120,6 +120,60 @@ pub struct AddRemoteDialog {
     pub error: Option<String>,
 }
 
+/// The interactive rebase dialog: the commits newest first, as in the
+/// history.
+#[derive(Clone)]
+pub struct RebaseDialog {
+    pub tab: Entity<RepoView>,
+    pub base: Option<String>,
+    pub head: String,
+    /// Scrolls the list to a row.
+    pub scroll: ScrollHandle,
+    pub branch: Option<String>,
+    pub pushed: usize,
+    pub rows: Vec<RebaseRow>,
+    /// The order the commits were in, newest first.
+    pub original: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct RebaseRow {
+    pub commit: vcs::RebaseCommit,
+    pub action: vcs::RebaseAction,
+    /// The message, edited for a reword.
+    pub message: Entity<Editor>,
+}
+
+impl RebaseDialog {
+    /// The steps for git, oldest first.
+    pub fn steps(&self, cx: &App) -> Vec<vcs::RebaseStep> {
+        self.rows
+            .iter()
+            .rev()
+            .map(|row| vcs::RebaseStep {
+                id: row.commit.id.clone(),
+                action: row.action,
+                message: (row.action == vcs::RebaseAction::Reword)
+                    .then(|| row.message.read(cx).text().to_string()),
+            })
+            .collect()
+    }
+
+    /// Whether running it would change anything.
+    pub fn changes_anything(&self, cx: &App) -> bool {
+        let order: Vec<&str> = self.rows.iter().map(|r| r.commit.id.as_str()).collect();
+        order != self.original.iter().map(String::as_str).collect::<Vec<_>>()
+            || self.rows.iter().any(|row| match row.action {
+                vcs::RebaseAction::Pick => false,
+                vcs::RebaseAction::Reword => {
+                    row.message.read(cx).text().trim_end() != row.commit.message.trim_end()
+                }
+                _ => true,
+            })
+    }
+}
+
 #[derive(Clone)]
 pub struct CloneDialog {
     pub url_input: Entity<Editor>,
@@ -138,6 +192,7 @@ pub enum Overlay {
     Confirm(ConfirmDialog),
     Clone(CloneDialog),
     AddRemote(AddRemoteDialog),
+    InteractiveRebase(RebaseDialog),
     Push(PushDialog),
     Files(FilesDialog),
     Describe(DescribeDialog),
@@ -215,6 +270,7 @@ pub enum CmdId {
     CheckoutDetached,
     MergeCommit,
     RebaseOnto,
+    InteractiveRebase,
     BranchAt,
     TagAt,
     SavePatch,
@@ -274,7 +330,7 @@ impl PaletteCategory {
         use CmdId::*;
         match id {
             NewBranch | NewBookmark | BranchAt | TagAt | CheckoutDetached | MergeCommit
-            | RebaseOnto | CheckoutBranchAt(_) => PaletteCategory::Branches,
+            | RebaseOnto | InteractiveRebase | CheckoutBranchAt(_) => PaletteCategory::Branches,
             GoHistory | GoChanges | GoStashes | GoRemotes | GoSettings | DockDetailsRight
             | DockDetailsBottom | CommandLog | Blame | FileHistory | Help | Compare => {
                 PaletteCategory::Views
@@ -860,6 +916,9 @@ impl KatanaApp {
                     set_upstream: *set_upstream,
                 }));
                 cx.notify();
+            }
+            RepoEvent::InteractiveRebase { tab, plan, preset } => {
+                app.open_rebase_dialog(tab.clone(), plan.clone(), preset.clone(), cx)
             }
             RepoEvent::Prompt(dialog) => {
                 app.invalidate_overlay_request();
@@ -1447,6 +1506,137 @@ impl KatanaApp {
             default_name,
             error: None,
         }));
+        cx.notify();
+    }
+
+    pub(crate) fn open_rebase_dialog(
+        &mut self,
+        tab: Entity<RepoView>,
+        plan: vcs::RebasePlan,
+        preset: Option<(String, vcs::RebaseAction)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((id, _)) = &preset
+            && !plan.commits.iter().any(|c| &c.id == id)
+        {
+            let short: String = id.chars().take(8).collect();
+            self.push_toast(format!("{short} is not in the current branch"), true, cx);
+            return;
+        }
+        let rows: Vec<RebaseRow> = plan
+            .commits
+            .into_iter()
+            .map(|commit| {
+                let action = match &preset {
+                    Some((id, action)) if *id == commit.id => *action,
+                    _ => vcs::RebaseAction::Pick,
+                };
+                let message = cx.new(|cx| {
+                    let mut editor = Editor::new("Commit message", true, cx);
+                    editor.set_text(commit.message.clone(), cx);
+                    editor
+                });
+                RebaseRow {
+                    commit,
+                    action,
+                    message,
+                }
+            })
+            .collect();
+        // A reword starts in its message.
+        self.pending_focus = rows
+            .iter()
+            .find(|r| r.action == vcs::RebaseAction::Reword)
+            .map(|r| r.message.read(cx).focus_handle.clone())
+            .or_else(|| Some(self.dialog_focus.clone()));
+        // Show the chosen commit (often at the bottom of a long list).
+        let scroll = ScrollHandle::new();
+        if let Some(ix) = rows
+            .iter()
+            .position(|r| r.action != vcs::RebaseAction::Pick)
+        {
+            scroll.scroll_to_item(ix);
+        }
+        self.invalidate_overlay_request();
+        self.overlay = Some(Overlay::InteractiveRebase(RebaseDialog {
+            tab,
+            base: plan.base,
+            head: plan.head,
+            scroll,
+            branch: plan.branch,
+            pushed: plan.pushed,
+            original: rows.iter().map(|r| r.commit.id.clone()).collect(),
+            rows,
+            error: None,
+        }));
+        cx.notify();
+    }
+
+    /// Change what the dialog's row `index` does.
+    pub(crate) fn set_rebase_action(
+        &mut self,
+        index: usize,
+        action: vcs::RebaseAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Overlay::InteractiveRebase(dialog)) = &mut self.overlay
+            && let Some(row) = dialog.rows.get_mut(index)
+        {
+            row.action = action;
+            dialog.error = None;
+            // Into the message for a reword; otherwise back to the dialog,
+            // as a focused message editor may have just gone.
+            self.pending_focus = Some(if action == vcs::RebaseAction::Reword {
+                row.message.read(cx).focus_handle.clone()
+            } else {
+                self.dialog_focus.clone()
+            });
+            cx.notify();
+        }
+    }
+
+    /// Move the dialog's row `index` up (newer) or down (older).
+    pub(crate) fn move_rebase_row(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        if let Some(Overlay::InteractiveRebase(dialog)) = &mut self.overlay {
+            let other = if up {
+                index.checked_sub(1)
+            } else {
+                Some(index + 1)
+            };
+            if let Some(other) = other.filter(|&o| o < dialog.rows.len())
+                && index < dialog.rows.len()
+            {
+                dialog.rows.swap(index, other);
+                dialog.error = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn submit_rebase(&mut self, cx: &mut Context<Self>) {
+        let Some(Overlay::InteractiveRebase(dialog)) = self.overlay.clone() else {
+            return;
+        };
+        let steps = dialog.steps(cx);
+        let checked = if dialog.changes_anything(cx) {
+            vcs::validate_rebase_steps(&steps, dialog.base.is_none())
+        } else {
+            Err("Nothing to change: pick another action or move a commit".to_string())
+        };
+        match checked {
+            Ok(()) => {
+                self.overlay = None;
+                self.pending_focus = Some(dialog.tab.read(cx).focus_handle());
+                dialog.tab.update(cx, |view, cx| {
+                    view.interactive_rebase(dialog.base, dialog.head, dialog.branch, steps, cx)
+                });
+            }
+            Err(err) => {
+                if let Some(Overlay::InteractiveRebase(open)) = &mut self.overlay {
+                    open.error = Some(err);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -2252,6 +2442,14 @@ impl KatanaApp {
                 context: None,
             },
             PaletteItem {
+                id: CmdId::InteractiveRebase,
+                label: "Interactive rebase from selected commit…".into(),
+                detail: "Reword, squash, fixup, reorder or drop it and the commits after it".into(),
+                shortcut: "",
+                enabled: is_git && has_selected,
+                context: None,
+            },
+            PaletteItem {
                 id: CmdId::ResetSoft,
                 label: "Reset to selected commit (soft)".into(),
                 detail: "Move HEAD while keeping index and working tree".into(),
@@ -2755,6 +2953,11 @@ impl KatanaApp {
                     view.update(cx, |view, cx| view.request_rebase(id, short, cx));
                 }
             }
+            CmdId::InteractiveRebase => {
+                if let Some((view, id)) = selected_commit(&active, cx) {
+                    view.update(cx, |view, cx| view.open_interactive_rebase(id, None, cx));
+                }
+            }
             CmdId::BranchAt => {
                 if let Some((view, id)) = selected_commit(&active, cx) {
                     view.update(cx, |view, cx| view.prompt_branch_at(id, cx));
@@ -2953,6 +3156,8 @@ impl KatanaApp {
             Some(Overlay::Describe(_)) => {}
             Some(Overlay::Files(_)) => self.submit_files(true, cx),
             Some(Overlay::Push(_)) => self.submit_push(cx),
+            // Enter types a new line in a message; the button starts it.
+            Some(Overlay::InteractiveRebase(_)) => {}
             Some(Overlay::Help)
             | Some(Overlay::Blame(_))
             | Some(Overlay::FileHistory(_))
@@ -3027,6 +3232,7 @@ fn overlay_targets_view(overlay: &Overlay, view: &Entity<RepoView>) -> bool {
         Overlay::Describe(dialog) => &dialog.tab == view,
         Overlay::Files(dialog) => &dialog.tab == view,
         Overlay::Push(dialog) => &dialog.tab == view,
+        Overlay::InteractiveRebase(dialog) => &dialog.tab == view,
         Overlay::Confirm(dialog) => match &dialog.kind {
             ConfirmKind::DiscardFile { tab, .. }
             | ConfirmKind::RestoreJjFile { tab, .. }

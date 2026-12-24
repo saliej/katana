@@ -20,6 +20,9 @@
 //!   context-menu [index|id]     open a commit's right-click menu
 //!   menu-run <label> [> <sub>]  run a menu item by its label path
 //!   menu-close                  close the context menu
+//!   rebase-i <rev>              open the interactive rebase dialog
+//!   rebase-action <row> <action> | rebase-move <row> <up|down> |
+//!   rebase-message <row> <text> edit it (rows newest first)
 //!   sidebar-click <key> [n]     click a sidebar row (n=2: double-click)
 //!   sidebar-menu <key>          open a sidebar row's right-click menu
 //!   sidebar-filter <text>       filter the sidebar tree
@@ -244,6 +247,7 @@ pub fn is_idle(app: &KatanaApp, cx: &App) -> bool {
                 && view.pending_lookups == 0
                 && view.search.as_ref().is_none_or(|s| !s.loading)
                 && view.compare.as_ref().is_none_or(|c| !c.loading)
+                && !view.rebase_loading
                 && view
                     .settings_page
                     .as_ref()
@@ -1480,6 +1484,7 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
                     }
                     app.submit_describe(cx);
                 }
+                Some(Overlay::InteractiveRebase(_)) => app.submit_rebase(cx),
                 Some(Overlay::AddRemote(dialog)) => {
                     // `dialog-submit [url]` or `dialog-submit <name> <url>`;
                     // `dialog-submit` alone submits the fields as they are.
@@ -1528,6 +1533,48 @@ pub fn execute(app: &mut KatanaApp, line: &str, cx: &mut Context<KatanaApp>) -> 
         "dialog-cancel" if !app.credentials.is_empty() => {
             app.answer_credential(false, cx);
             ok(json!("cancelled"))
+        }
+        "rebase-i" | "rebase-action" | "rebase-move" | "rebase-message" => {
+            // `rebase-i <rev>` opens the dialog; `rebase-action <row> <pick|
+            // reword|squash|fixup|drop>`, `rebase-move <row> <up|down>` and
+            // `rebase-message <row> <text>` edit it (rows newest first);
+            // `dialog-submit` starts it.
+            if cmd == "rebase-i" {
+                let Some(view) = active else {
+                    return err("no active repository");
+                };
+                if rest.is_empty() {
+                    return err("usage: rebase-i <rev>");
+                }
+                let rev = rest.to_string();
+                view.update(cx, |v, cx| v.open_interactive_rebase(rev, None, cx));
+                return ok(json!(rest));
+            }
+            let Some(Overlay::InteractiveRebase(dialog)) = app.overlay.clone() else {
+                return err("no interactive rebase dialog is open");
+            };
+            let (index, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let Some(index) = index
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i < dialog.rows.len())
+            else {
+                return err("no such row");
+            };
+            match cmd {
+                "rebase-action" => match vcs::RebaseAction::from_name(value) {
+                    Some(action) => app.set_rebase_action(index, action, cx),
+                    None => return err("action: pick, reword, squash, fixup or drop"),
+                },
+                "rebase-move" => app.move_rebase_row(index, value.trim() == "up", cx),
+                _ => {
+                    let text = unescape(value.trim_start());
+                    dialog.rows[index]
+                        .message
+                        .update(cx, |ed, cx| ed.set_text(text, cx));
+                }
+            }
+            ok(json!(rest))
         }
         "dialog-cancel" => {
             app.overlay = None;
@@ -1913,6 +1960,19 @@ fn state_json(app: &KatanaApp, cx: &App) -> Value {
             "force": dialog.force,
             "tags": dialog.tags,
             "set_upstream": dialog.set_upstream,
+        }),
+        Some(Overlay::InteractiveRebase(dialog)) => json!({
+            "type": "interactive_rebase",
+            "base": dialog.base,
+            "branch": dialog.branch,
+            "pushed": dialog.pushed,
+            "error": dialog.error,
+            "rows": dialog.rows.iter().map(|row| json!({
+                "id": row.commit.id,
+                "summary": row.commit.summary(),
+                "action": row.action.name(),
+                "message": row.message.read(cx).text(),
+            })).collect::<Vec<_>>(),
         }),
         Some(Overlay::AddRemote(dialog)) => json!({
             "type": "add_remote",

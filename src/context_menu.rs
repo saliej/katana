@@ -5,7 +5,7 @@
 //! go through the same confirmation dialogs as before.
 use crate::sidebar_tree::{SectionKey, SidebarItem};
 
-use crate::vcs::{Branch, Commit, RefKind, ResetMode, VcsKind};
+use crate::vcs::{Branch, Commit, RebaseAction, RefKind, ResetMode, VcsKind};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
@@ -94,6 +94,11 @@ pub enum MenuAction {
     RequestClearStashes,
     ShowOperations,
     JjUndo,
+    /// Open the interactive rebase dialog from `from`, with `preset` chosen.
+    InteractiveRebase {
+        from: String,
+        preset: Option<(String, crate::vcs::RebaseAction)>,
+    },
     /// Compare two revisions in place of the history.
     Compare {
         base: String,
@@ -709,6 +714,31 @@ fn git_menu(commit: &Commit, ctx: &MenuContext) -> Vec<MenuEntry> {
             },
         ));
     }
+    entries.push(MenuEntry::Separator);
+    // Rewriting history: the commit must be in the current branch (the
+    // dialog says so when it is not).
+    let rewrite = |label: &str, from: &str, preset: Option<RebaseAction>| {
+        MenuEntry::item(
+            label,
+            MenuAction::InteractiveRebase {
+                from: from.to_string(),
+                preset: preset.map(|action| (id.clone(), action)),
+            },
+        )
+    };
+    entries.push(rewrite("Interactive Rebase from Here...", &id, None));
+    entries.push(rewrite("Reword...", &id, Some(RebaseAction::Reword)));
+    match commit.parents.as_slice() {
+        [parent] => {
+            entries.push(rewrite(
+                "Squash into Parent...",
+                parent,
+                Some(RebaseAction::Squash),
+            ));
+        }
+        _ => entries.push(MenuEntry::disabled("Squash into Parent...")),
+    }
+    entries.push(rewrite("Drop...", &id, Some(RebaseAction::Drop)));
     entries.push(MenuEntry::Separator);
     let reset = |label: &str, mode: ResetMode| {
         MenuEntry::item(

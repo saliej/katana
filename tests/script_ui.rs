@@ -3055,6 +3055,304 @@ fn run_ui_script(tag: &str, script: &str) -> Vec<Value> {
     parse_lines(&String::from_utf8_lossy(&output.stdout))
 }
 
+fn git_out(repo: &Path, args: &[&str]) -> String {
+    String::from_utf8_lossy(&git_cmd(repo, args).output().unwrap().stdout)
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn scripted_ui_interactive_rebase_rewrites_history() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = temp_dir("rebase-i");
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "ui@test.local"]);
+    run_git(&repo, &["config", "user.name", "UI Test"]);
+    for n in 1..=5 {
+        std::fs::write(repo.join(format!("f{n}.txt")), format!("{n}\n")).unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-qm", &format!("C{n}")]);
+    }
+    let c2 = git_out(&repo, &["rev-parse", "HEAD~3"]);
+
+    let responses = run_ui_script(
+        "rebase-i",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                // Rows newest first: C5, C4, C3, C2.
+                "rebase-i {c2}\n",
+                "wait\n",
+                "state\n",
+                // Unchanged, it refuses to run.
+                "dialog-submit\n",
+                "state\n",
+                "rebase-action 3 reword\n",
+                "rebase-message 3 Second\\n\\nWith a body\n",
+                "rebase-action 1 fixup\n",
+                "rebase-action 0 drop\n",
+                "state\n",
+                "dialog-submit\n",
+                "wait\n",
+                "state\n",
+                // Reorder the two newest commits from the menu's Reword.
+                "context-menu 0\n",
+                "menu-run Reword...\n",
+                "wait\n",
+                "state\n",
+                "dialog-cancel\n",
+                "rebase-i HEAD~1\n",
+                "wait\n",
+                "rebase-move 0 down\n",
+                "dialog-submit\n",
+                "wait\n",
+                "state\n",
+                // Squashing the oldest commit has nothing to meld into.
+                "rebase-i HEAD~2\n",
+                "wait\n",
+                "rebase-action 2 squash\n",
+                "dialog-submit\n",
+                "state\n",
+                "quit\n",
+            ),
+            repo = repo.display(),
+            c2 = c2,
+        ),
+    );
+    assert!(
+        responses.iter().all(|r| r["ok"] == true),
+        "every command should succeed: {responses:?}"
+    );
+    let states: Vec<&Value> = responses
+        .iter()
+        .filter_map(|r| r.get("result"))
+        .filter(|r| r.get("tabs").is_some())
+        .collect();
+
+    let opened = &states[0]["overlay"];
+    assert_eq!(opened["type"], "interactive_rebase", "{opened}");
+    let summaries: Vec<&str> = opened["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(summaries, ["C5", "C4", "C3", "C2"]);
+    assert!(
+        states[1]["overlay"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Nothing to change")),
+        "{}",
+        states[1]["overlay"]
+    );
+    let actions: Vec<&str> = states[2]["overlay"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["drop", "fixup", "pick", "reword"]);
+
+    // C5 dropped, C4 melded into C3, C2 reworded.
+    assert_eq!(states[3]["overlay"]["type"], "none");
+    assert_eq!(states[3]["tabs"][0]["in_progress"], Value::Null);
+    let summaries = |state: &Value| -> Vec<String> {
+        state["tabs"][0]["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["summary"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(summaries(states[3]), ["C3", "Second", "C1"]);
+    assert!(!repo.join("f5.txt").exists());
+    assert!(!repo.join(".git/katana-rebase").exists());
+
+    // The menu's Reword opens the dialog with that commit set to reword.
+    let reword = &states[4]["overlay"];
+    assert_eq!(reword["rows"][0]["action"], "reword", "{reword}");
+    assert_eq!(reword["rows"][0]["message"], "C3");
+
+    // Moved down: C3 now comes before Second.
+    assert_eq!(summaries(states[5]), ["Second", "C3", "C1"]);
+    assert_eq!(
+        git_out(&repo, &["log", "-1", "--format=%B", "HEAD"]),
+        "Second\n\nWith a body"
+    );
+    assert_eq!(
+        git_out(&repo, &["show", "--format=", "--name-only", "HEAD~1"]),
+        "f3.txt\nf4.txt"
+    );
+    assert_eq!(states[5]["overlay"]["type"], "none");
+
+    assert!(
+        states[6]["overlay"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no commit before it")),
+        "{}",
+        states[6]["overlay"]
+    );
+}
+
+#[test]
+fn scripted_ui_interactive_rebase_stops_on_conflicts() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = temp_dir("rebase-i-conflict");
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "ui@test.local"]);
+    run_git(&repo, &["config", "user.name", "UI Test"]);
+    for n in 1..=3 {
+        std::fs::write(repo.join("f.txt"), format!("{n}\n")).unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-qm", &format!("C{n}")]);
+    }
+    let head = git_out(&repo, &["rev-parse", "HEAD"]);
+    let responses = run_ui_script(
+        "rebase-i-conflict",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                "rebase-i HEAD~1\n",
+                "wait\n",
+                "rebase-move 0 down\n",
+                "dialog-submit\n",
+                "wait\n",
+                "state\n",
+                "abort-op\n",
+                "dialog-confirm\n",
+                "wait\n",
+                "state\n",
+                "quit\n",
+            ),
+            repo = repo.display(),
+        ),
+    );
+    let states: Vec<&Value> = responses
+        .iter()
+        .filter_map(|r| r.get("result"))
+        .filter(|r| r.get("tabs").is_some())
+        .collect();
+    assert_eq!(
+        states[0]["tabs"][0]["in_progress"], "rebase",
+        "{responses:?}"
+    );
+    assert_eq!(states[1]["tabs"][0]["in_progress"], Value::Null);
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), head);
+    assert!(!repo.join(".git/katana-rebase").exists());
+}
+
+#[test]
+fn scripted_ui_interactive_rebase_is_safe_to_skip_and_refuses_stale_plans() {
+    if !display_available() {
+        eprintln!("skipping UI script test: no display server available");
+        return;
+    }
+    let repo = temp_dir("rebase-i-safe");
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "ui@test.local"]);
+    run_git(&repo, &["config", "user.name", "UI Test"]);
+    // Squash messages keep no comments whatever the cleanup setting.
+    run_git(&repo, &["config", "commit.cleanup", "whitespace"]);
+    for n in 1..=3 {
+        std::fs::write(repo.join("f.txt"), format!("{n}\n")).unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-qm", &format!("C{n}")]);
+    }
+    std::fs::write(repo.join("late.txt"), "late\n").unwrap();
+    let responses = run_ui_script(
+        "rebase-i-safe",
+        &format!(
+            concat!(
+                "open {repo}\n",
+                "wait\n",
+                // Rows: C3, C2. C3 first conflicts; skipping it must not
+                // give C2's new message to another commit.
+                "rebase-i HEAD~1\n",
+                "wait\n",
+                "rebase-action 1 reword\n",
+                "rebase-message 1 #2 Second\n",
+                "rebase-move 0 down\n",
+                "dialog-submit\n",
+                "wait\n",
+                "state\n",
+                "skip-op\n",
+                "wait\n",
+                "state\n",
+                // A commit made while the dialog is open stops the rebase.
+                "rebase-i HEAD\n",
+                "wait\n",
+                "stage late.txt\n",
+                "message Late\n",
+                "commit\n",
+                "wait\n",
+                "rebase-action 0 drop\n",
+                "dialog-submit\n",
+                "wait\n",
+                "state\n",
+                // Squash with commit.cleanup=whitespace.
+                "rebase-i HEAD~1\n",
+                "wait\n",
+                "rebase-action 0 squash\n",
+                "dialog-submit\n",
+                "wait\n",
+                "state\n",
+                "quit\n",
+            ),
+            repo = repo.display(),
+        ),
+    );
+    let states: Vec<&Value> = responses
+        .iter()
+        .filter_map(|r| r.get("result"))
+        .filter(|r| r.get("tabs").is_some())
+        .collect();
+    assert_eq!(
+        states[0]["tabs"][0]["in_progress"], "rebase",
+        "{responses:?}"
+    );
+    assert_eq!(
+        states[1]["tabs"][0]["in_progress"],
+        Value::Null,
+        "{responses:?}"
+    );
+    let summaries = |state: &Value| -> Vec<String> {
+        state["tabs"][0]["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["summary"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // C3 skipped; C2 reworded (its '#' line kept); C1 untouched.
+    assert_eq!(summaries(states[1]), ["#2 Second", "C1"]);
+    assert_eq!(summaries(states[2]), ["Late", "#2 Second", "C1"]);
+    // The stale plan was refused: Late is still there.
+    assert!(
+        states[2]["toasts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["message"].as_str().unwrap().contains("changed since")),
+        "{}",
+        states[2]["toasts"]
+    );
+    // The squash happened last: Late melded into "#2 Second", no comments.
+    let last = git_out(&repo, &["log", "-1", "--format=%B"]);
+    assert!(!last.contains("# This is a combination"), "{last}");
+    assert!(
+        last.contains("#2 Second") && last.contains("Late"),
+        "{last}"
+    );
+}
+
 fn tab_states(responses: &[Value]) -> Vec<Value> {
     responses
         .iter()

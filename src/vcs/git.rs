@@ -138,6 +138,331 @@ fn submodule_flags(field: &str) -> Option<SubmoduleFlags> {
     })
 }
 
+/// `text` quoted for the POSIX shell git runs editor commands with.
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// A path as the shell git runs commands with reads it (forward slashes
+/// also work for Git for Windows).
+fn sh_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    sh_quote(&path)
+}
+
+/// The commits from `rev` to HEAD, for an interactive rebase.
+pub fn rebase_plan(repo: &Repo, rev: &str) -> Result<RebasePlan, String> {
+    validate_rev(rev)?;
+    let cwd = &repo.path;
+    if !has_head(cwd) {
+        return Err("There are no commits yet".to_string());
+    }
+    if let Some(kind) = detect_in_progress(cwd) {
+        return Err(format!("Finish the {} in progress first", kind.name()));
+    }
+    let from = git_str(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{commit}}", rev.trim()),
+        ],
+    )
+    .map(|id| id.trim().to_string())
+    .map_err(|_| format!("`{rev}` is not a commit"))?;
+    let short: String = from.chars().take(8).collect();
+    let head = git_str(cwd, &["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_string();
+    if git_str(cwd, &["merge-base", "--is-ancestor", &from, &head]).is_err() {
+        return Err(format!("{short} is not in the current branch"));
+    }
+    let base = git_str(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", &format!("{from}^")],
+    )
+    .ok()
+    .map(|id| id.trim().to_string());
+    let mut range = vec![head.clone()];
+    if let Some(base) = &base {
+        range.push(format!("^{base}"));
+    }
+    let mut args: Vec<String> = [
+        "--no-pager",
+        "log",
+        "--no-show-signature",
+        "--topo-order",
+        "--no-color",
+        "--format=%H%x00%h%x00%P%x00%B%x1e",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(range.iter().cloned());
+    args.push("--".to_string());
+    let raw = git_owned(cwd, &args)?;
+    let mut commits = Vec::new();
+    for record in raw.split('\x1e') {
+        let record = record.trim_start_matches('\n');
+        if record.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = record.splitn(4, '\0').collect();
+        let [id, short_id, parents, message] = fields.as_slice() else {
+            continue;
+        };
+        if parents.split_whitespace().count() > 1 {
+            return Err(format!(
+                "{short_id} is a merge: interactive rebase works on a linear history"
+            ));
+        }
+        commits.push(RebaseCommit {
+            id: id.to_string(),
+            short_id: short_id.to_string(),
+            message: message.trim_end().to_string(),
+        });
+    }
+    if commits.len() > 300 {
+        return Err(format!(
+            "That is {} commits: rebase fewer at a time",
+            commits.len()
+        ));
+    }
+    // Commits on a remote branch need a force push once rewritten.
+    let mut unpushed: Vec<String> = vec!["rev-list".to_string(), "--count".to_string()];
+    unpushed.extend(range.iter().cloned());
+    unpushed.extend(["--not".to_string(), "--remotes".to_string()]);
+    let unpushed: usize = git_owned(cwd, &unpushed)
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(commits.len());
+    let branch = git_str(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    Ok(RebasePlan {
+        base,
+        head,
+        pushed: commits.len().saturating_sub(unpushed),
+        commits,
+        branch,
+    })
+}
+
+/// One line of the todo list.
+#[derive(Debug, PartialEq, Eq)]
+enum TodoLine {
+    Pick(String),
+    Fixup(String),
+    /// Meld in, taking this commit's message (`fixup -C`).
+    FixupWithMessage(String),
+    Drop(String),
+}
+
+/// A commit kept by the rebase and the commits melded into it.
+struct TodoGroup<'a> {
+    target: &'a RebaseStep,
+    melds: Vec<&'a RebaseStep>,
+}
+
+/// The groups of `steps` (oldest first), and the dropped commits.
+fn todo_groups(steps: &[RebaseStep]) -> (Vec<TodoGroup<'_>>, Vec<&RebaseStep>) {
+    let mut groups: Vec<TodoGroup> = Vec::new();
+    let mut dropped = Vec::new();
+    for step in steps {
+        match step.action {
+            RebaseAction::Drop => dropped.push(step),
+            RebaseAction::Squash | RebaseAction::Fixup => {
+                if let Some(group) = groups.last_mut() {
+                    group.melds.push(step);
+                }
+            }
+            RebaseAction::Pick | RebaseAction::Reword => groups.push(TodoGroup {
+                target: step,
+                melds: Vec::new(),
+            }),
+        }
+    }
+    (groups, dropped)
+}
+
+/// The todo for `steps`. Messages are made here rather than by git (which
+/// would want an editor): a reword picks a copy with the new message, and
+/// a squash ends with `fixup -C` of a copy carrying the combined message.
+/// `message_of` reads a commit's message; `copy` makes a copy of a commit
+/// with a message.
+fn rebase_todo(
+    steps: &[RebaseStep],
+    message_of: &mut dyn FnMut(&str) -> Result<String, String>,
+    copy: &mut dyn FnMut(&str, &str) -> Result<String, String>,
+) -> Result<Vec<TodoLine>, String> {
+    let (groups, dropped) = todo_groups(steps);
+    let mut todo = Vec::new();
+    for group in groups {
+        let target = group.target;
+        let new_message = target
+            .message
+            .as_deref()
+            .filter(|_| target.action == RebaseAction::Reword);
+        todo.push(TodoLine::Pick(match new_message {
+            Some(message) => copy(&target.id, message)?,
+            None => target.id.clone(),
+        }));
+        let squashes = group.melds.iter().any(|s| s.action == RebaseAction::Squash);
+        for (ix, step) in group.melds.iter().enumerate() {
+            if squashes && ix + 1 == group.melds.len() {
+                let mut messages = vec![match new_message {
+                    Some(message) => message.trim_end().to_string(),
+                    None => message_of(&target.id)?,
+                }];
+                for meld in &group.melds {
+                    if meld.action == RebaseAction::Squash {
+                        messages.push(message_of(&meld.id)?);
+                    }
+                }
+                let combined = messages.join("\n\n");
+                todo.push(TodoLine::FixupWithMessage(copy(&step.id, &combined)?));
+            } else {
+                todo.push(TodoLine::Fixup(step.id.clone()));
+            }
+        }
+    }
+    // Listed so that rebase.missingCommitsCheck sees them.
+    todo.extend(dropped.into_iter().map(|s| TodoLine::Drop(s.id.clone())));
+    Ok(todo)
+}
+
+fn todo_text(todo: &[TodoLine]) -> String {
+    todo.iter()
+        .map(|line| match line {
+            TodoLine::Pick(id) => format!("pick {id}\n"),
+            TodoLine::Fixup(id) => format!("fixup {id}\n"),
+            TodoLine::FixupWithMessage(id) => format!("fixup -C {id}\n"),
+            TodoLine::Drop(id) => format!("drop {id}\n"),
+        })
+        .collect()
+}
+
+/// A copy of `id` with `message`: same tree, parent and author.
+fn reworded_copy(cwd: &Path, id: &str, message_file: &Path) -> Result<String, String> {
+    let author = git_str(
+        cwd,
+        &["log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", id],
+    )?;
+    let author: Vec<&str> = author.trim_end_matches('\n').splitn(3, '\0').collect();
+    let [name, email, date] = author.as_slice() else {
+        return Err(format!("Could not read the author of {id}"));
+    };
+    let tree = format!("{id}^{{tree}}");
+    let mut args = vec!["commit-tree".to_string(), tree];
+    if let Ok(parent) = git_str(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", &format!("{id}^")],
+    ) {
+        args.extend(["-p".to_string(), parent.trim().to_string()]);
+    }
+    args.extend([
+        "-F".to_string(),
+        message_file.to_string_lossy().into_owned(),
+    ]);
+    let env = vec![
+        ("GIT_AUTHOR_NAME".to_string(), name.to_string()),
+        ("GIT_AUTHOR_EMAIL".to_string(), email.to_string()),
+        ("GIT_AUTHOR_DATE".to_string(), date.to_string()),
+    ];
+    super::with_env(env, || git_owned(cwd, &args)).map(|id| id.trim().to_string())
+}
+
+/// Remove an interactive rebase's files once it is over.
+fn finish_rebase(cwd: &Path, result: Result<String, String>) -> Result<String, String> {
+    if let Ok(dir) = git_str(cwd, &["rev-parse", "--absolute-git-dir"]) {
+        let git_dir = std::path::PathBuf::from(dir.trim());
+        if in_progress_at(&git_dir) != Some(InProgressKind::Rebase) {
+            let _ = std::fs::remove_dir_all(git_dir.join("katana-rebase"));
+        }
+    }
+    result
+}
+
+fn interactive_rebase(
+    cwd: &Path,
+    base: Option<&str>,
+    head: &str,
+    branch: Option<&str>,
+    steps: &[RebaseStep],
+) -> Result<String, String> {
+    validate_rebase_steps(steps, base.is_none())?;
+    if let Some(base) = base {
+        validate_rev(base)?;
+    }
+    if let Some(kind) = detect_in_progress(cwd) {
+        return Err(format!("Finish the {} in progress first", kind.name()));
+    }
+    // The commits must be the ones the steps were chosen for.
+    let current_head = git_str(cwd, &["rev-parse", "--verify", "HEAD"])?;
+    let current_branch = git_str(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    if current_head.trim() != head || current_branch.as_deref() != branch {
+        return Err("The branch changed since the rebase was set up: open it again".to_string());
+    }
+    let mut list = vec!["rev-list".to_string(), head.to_string()];
+    if let Some(base) = base {
+        list.push(format!("^{base}"));
+    }
+    let mut expected: Vec<String> = git_owned(cwd, &list)?.lines().map(str::to_string).collect();
+    let mut given: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+    expected.sort();
+    given.sort();
+    if expected != given {
+        return Err("The steps do not match the commits being rebased".to_string());
+    }
+
+    let git_dir = git_str(cwd, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = std::path::PathBuf::from(git_dir.trim());
+    // The todo; it lives in the repository until the rebase is over.
+    let dir = git_dir.join("katana-rebase");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut written = 0;
+    let mut copy = |id: &str, message: &str| -> Result<String, String> {
+        written += 1;
+        let path = dir.join(format!("message-{written}"));
+        std::fs::write(&path, format!("{}\n", message.trim_end()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        reworded_copy(cwd, id, &path)
+    };
+    let mut message_of = |id: &str| -> Result<String, String> {
+        git_str(cwd, &["log", "-1", "--format=%B", id]).map(|m| m.trim_end().to_string())
+    };
+    let todo = rebase_todo(steps, &mut message_of, &mut copy)?;
+    let todo_path = dir.join("todo");
+    std::fs::write(&todo_path, todo_text(&todo))
+        .map_err(|e| format!("{}: {e}", todo_path.display()))?;
+    // git runs the sequence editor with the todo file's path: replace it.
+    let editor = format!("cp {}", sh_path(&todo_path));
+    let mut args = vec![
+        // The todo is replaced, so git's update-ref lines would be lost.
+        "-c",
+        "rebase.updateRefs=false",
+        "rebase",
+        "--interactive",
+        "--no-autosquash",
+    ];
+    match base {
+        Some(base) => args.push(base),
+        None => args.push("--root"),
+    }
+    let result = super::with_env(vec![("GIT_SEQUENCE_EDITOR".to_string(), editor)], || {
+        git_str(cwd, &args)
+    });
+    finish_rebase(cwd, result)
+}
+
 fn detect_in_progress(cwd: &Path) -> Option<InProgressKind> {
     let raw = git_str(cwd, &["rev-parse", "--absolute-git-dir"]).ok()?;
     let dir = std::path::PathBuf::from(raw.trim());
@@ -1943,22 +2268,28 @@ pub fn run_git_op(repo: &Repo, op: &GitOp) -> Result<String, String> {
             validate_rev(rev)?;
             git_str(cwd, &["rebase", rev.trim()])
         }
+        GitOp::InteractiveRebase {
+            base,
+            head,
+            branch,
+            steps,
+        } => interactive_rebase(cwd, base.as_deref(), head, branch.as_deref(), steps),
         GitOp::ContinueOperation(kind) => match kind {
             InProgressKind::Merge => git_str(cwd, &["merge", "--continue"]),
-            InProgressKind::Rebase => git_str(cwd, &["rebase", "--continue"]),
+            InProgressKind::Rebase => finish_rebase(cwd, git_str(cwd, &["rebase", "--continue"])),
             InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--continue"]),
             InProgressKind::Revert => git_str(cwd, &["revert", "--continue"]),
             InProgressKind::Am => git_str(cwd, &["am", "--continue"]),
         },
         GitOp::AbortOperation(kind) => match kind {
             InProgressKind::Merge => git_str(cwd, &["merge", "--abort"]),
-            InProgressKind::Rebase => git_str(cwd, &["rebase", "--abort"]),
+            InProgressKind::Rebase => finish_rebase(cwd, git_str(cwd, &["rebase", "--abort"])),
             InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--abort"]),
             InProgressKind::Revert => git_str(cwd, &["revert", "--abort"]),
             InProgressKind::Am => git_str(cwd, &["am", "--abort"]),
         },
         GitOp::SkipOperation(kind) => match kind {
-            InProgressKind::Rebase => git_str(cwd, &["rebase", "--skip"]),
+            InProgressKind::Rebase => finish_rebase(cwd, git_str(cwd, &["rebase", "--skip"])),
             InProgressKind::CherryPick => git_str(cwd, &["cherry-pick", "--skip"]),
             InProgressKind::Revert => git_str(cwd, &["revert", "--skip"]),
             InProgressKind::Am => git_str(cwd, &["am", "--skip"]),
@@ -1983,6 +2314,67 @@ fn unstage_all(cwd: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_rebase_todos() {
+        let step = |id: &str, action, message: Option<&str>| RebaseStep {
+            id: id.to_string(),
+            action,
+            message: message.map(str::to_string),
+        };
+        let steps = [
+            step("aa", RebaseAction::Reword, Some("New")),
+            step("bb", RebaseAction::Fixup, None),
+            step("cc", RebaseAction::Drop, None),
+        ];
+        assert!(validate_rebase_steps(&steps, false).is_ok());
+        let mut message_of = |id: &str| Ok(format!("msg {id}"));
+        let mut copies = Vec::new();
+        let mut copy = |id: &str, message: &str| {
+            copies.push((id.to_string(), message.to_string()));
+            Ok(format!("{id}-copy"))
+        };
+        let todo = rebase_todo(&steps, &mut message_of, &mut copy).unwrap();
+        assert_eq!(todo_text(&todo), "pick aa-copy\nfixup bb\ndrop cc\n");
+        assert_eq!(copies, [("aa".to_string(), "New".to_string())]);
+        // Squashes end in a copy with the combined message.
+        let steps = [
+            step("aa", RebaseAction::Pick, None),
+            step("bb", RebaseAction::Squash, None),
+            step("xx", RebaseAction::Drop, None),
+            step("cc", RebaseAction::Fixup, None),
+            step("dd", RebaseAction::Pick, None),
+        ];
+        let mut copies = Vec::new();
+        let mut copy = |id: &str, message: &str| {
+            copies.push((id.to_string(), message.to_string()));
+            Ok(format!("{id}-copy"))
+        };
+        let todo = rebase_todo(&steps, &mut message_of, &mut copy).unwrap();
+        assert_eq!(
+            todo_text(&todo),
+            "pick aa\nfixup bb\nfixup -C cc-copy\npick dd\ndrop xx\n"
+        );
+        assert_eq!(copies, [("cc".to_string(), "msg aa\n\nmsg bb".to_string())]);
+        assert!(validate_rebase_steps(&[step("aa", RebaseAction::Squash, None)], false).is_err());
+        assert!(validate_rebase_steps(&[step("aa", RebaseAction::Drop, None)], true).is_err());
+        assert!(validate_rebase_steps(&[step("aa", RebaseAction::Drop, None)], false).is_ok());
+        assert!(
+            validate_rebase_steps(
+                &[
+                    step("aa", RebaseAction::Drop, None),
+                    step("bb", RebaseAction::Fixup, None)
+                ],
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_rebase_steps(&[step("aa", RebaseAction::Reword, Some(" "))], false).is_err()
+        );
+        assert!(validate_rebase_steps(&[step("-x", RebaseAction::Pick, None)], false).is_err());
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
 
     #[test]
     fn cleanup_only_removes_expired_history_files() {

@@ -369,6 +369,7 @@ impl KatanaApp {
             Overlay::Describe(dialog) => self.render_describe_overlay(dialog, window, cx),
             Overlay::Files(dialog) => self.render_files_overlay(dialog, window, cx),
             Overlay::Push(dialog) => self.render_push_overlay(dialog, window, cx),
+            Overlay::InteractiveRebase(dialog) => self.render_rebase_overlay(dialog, window, cx),
             Overlay::Blame(dialog) => {
                 let dialog = crate::app::BlameDialog {
                     path: dialog.path,
@@ -1607,6 +1608,203 @@ impl KatanaApp {
                     )
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_add_remote(cx)),
+                    ),
+                ),
+        );
+        modal_backdrop(panel.into_any_element())
+    }
+
+    fn render_rebase_overlay(
+        &mut self,
+        dialog: crate::app::RebaseDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::vcs::RebaseAction;
+        let count = dialog.rows.len();
+        let branch = dialog
+            .branch
+            .clone()
+            .map(|b| format!("'{b}'"))
+            .unwrap_or_else(|| "the detached HEAD".to_string());
+        let mut rows = div()
+            .id("rebase-rows")
+            .track_scroll(&dialog.scroll)
+            .flex()
+            .flex_col()
+            .max_h(px(440.))
+            .overflow_y_scroll()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .rounded(px(8.));
+        for (ix, row) in dialog.rows.iter().enumerate() {
+            let dropped = row.action == RebaseAction::Drop;
+            let mut actions = div().flex().flex_row().gap(px(3.)).flex_none();
+            for action in RebaseAction::ALL {
+                actions = actions.child(
+                    ui::pill_button(
+                        SharedString::from(format!("rebase-{}-{ix}", action.name())),
+                        action.label(),
+                        row.action == action,
+                        false,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _window, cx| {
+                            this.set_rebase_action(ix, action, cx)
+                        },
+                    )),
+                );
+            }
+            let line = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    ui::pill_button(("rebase-up", ix), "Up", false, ix == 0).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _window, cx| this.move_rebase_row(ix, true, cx),
+                    )),
+                )
+                .child(
+                    ui::pill_button(("rebase-down", ix), "Down", false, ix + 1 == count).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.move_rebase_row(ix, false, cx)
+                        }),
+                    ),
+                )
+                .child(actions)
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme::HASH))
+                        .child(row.commit.short_id.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.5))
+                        .text_color(rgb(if dropped {
+                            theme::TEXT_DIM
+                        } else {
+                            theme::TEXT
+                        }))
+                        .when(dropped, |el| el.line_through())
+                        .child(row.commit.summary().to_string()),
+                );
+            let mut cell = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(6.))
+                .when(ix > 0, |el| {
+                    el.border_t_1().border_color(rgb(theme::BORDER))
+                })
+                .child(line);
+            if row.action == RebaseAction::Reword {
+                cell = cell.child(ui::text_area_view(
+                    row.message.clone(),
+                    window,
+                    cx,
+                    None,
+                    px(78.),
+                ));
+            }
+            if row.action.melds() {
+                let into = if row.action == RebaseAction::Squash {
+                    "Melds into the commit below, keeping both messages."
+                } else {
+                    "Melds into the commit below, keeping only its message."
+                };
+                cell = cell.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(into),
+                );
+            }
+            rows = rows.child(cell);
+        }
+        let mut panel = div()
+            .w(px(820.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(rgb(theme::BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_STRONG))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Interactive Rebase"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(format!(
+                        "Rewrite {count} commit{} on {branch}, newest first. Move commits up or down to reorder them.",
+                        if count == 1 { "" } else { "s" }
+                    )),
+            );
+        if dialog.pushed > 0 {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::YELLOW))
+                    .child(format!(
+                        "{} of these commits {} already on a remote branch: pushing the result needs a force push.",
+                        dialog.pushed,
+                        if dialog.pushed == 1 { "is" } else { "are" }
+                    )),
+            );
+        }
+        panel = panel.child(rows);
+        if let Some(err) = dialog.error {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::RED))
+                    .child(err),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    ui::pill_button("rebase-cancel", "Cancel", false, false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _window, cx| {
+                            this.overlay = None;
+                            if let Some(view) = this.active_view() {
+                                this.pending_focus = Some(view.read(cx).focus_handle());
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    ui::icon_pill_button(
+                        "rebase-submit",
+                        ui::Icon::History,
+                        "Start Rebase",
+                        true,
+                        false,
+                    )
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _window, cx| this.submit_rebase(cx)),
                     ),
                 ),
         );

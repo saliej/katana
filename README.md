@@ -146,6 +146,17 @@ A fast, modern **Git & Jujutsu (jj) client** built in Rust with
 - Clicking a branch, remote branch or tag selects its commit in All Commits;
   double-clicking a local branch checks it out. Clicking a stash shows its
   changes (file list and diff) with Apply / Pop / Drop.
+- **Interactive rebase** (Git): "Interactive Rebase from Here..." on a
+  commit of the current branch lists it and the commits after it, newest
+  first; each can be picked, reworded (with its message edited in place),
+  squashed or fixed up into the commit below it, dropped, or moved up and
+  down. "Reword...", "Squash into Parent..." and "Drop..." open the same
+  dialog with that choice made. It warns when commits are already on a
+  remote branch, refuses merges in the range or a branch that moved since
+  the dialog opened, and stops on conflicts like any rebase (Continue /
+  Skip / Abort in the banner). Messages are written by Katana (a squash
+  keeps both messages, without git's comment block); other branches
+  pointing into the range are not moved (`rebase.updateRefs` is off).
 - Right-click menus: branches (Checkout, Merge into and Rebase the current
   branch, New Branch from here, Rename, Set / Change / Unset Upstream,
   Delete, Copy name; remote branches also Delete from Remote, which runs
@@ -330,7 +341,7 @@ Supported commands:
 | Composer | `message <text>`, `amend <on\|off>`, `commit`, `describe`, `jj-new`, `jj-squash`, `jj-undo` |
 | Files | `stage <path>`, `unstage <path>`, `stage-all`, `unstage-all`, `discard <path>`, `restore <path>` |
 | Remotes | `add-remote <name> <url>`, `remove-remote <name>`, `fetch-remote <name>`, `prune-remote <name>` |
-| Refs | `checkout <branch>`, `checkout-detached <rev>`, `edit <rev>`, `abandon <rev>`, `create-branch <name>`, `create-branch-at <name> <rev>`, `create-bookmark <name> [rev]`, `create-tag <name> [rev]`, `delete-tag <name>`, `duplicate <rev>`, `new-child <rev>` |
+| Refs | `checkout <branch>`, `checkout-detached <rev>`, `edit <rev>`, `abandon <rev>`, `create-branch <name>`, `create-branch-at <name> <rev>`, `create-bookmark <name> [rev]`, `create-tag <name> [rev]`, `delete-tag <name>`, `duplicate <rev>`, `new-child <rev>`, `rebase-i <rev>`, `rebase-action <row> <pick\|reword\|squash\|fixup\|drop>`, `rebase-move <row> <up\|down>`, `rebase-message <row> <text>` |
 | History ops | `cherry-pick <rev>`, `revert <rev>`, `reset <rev> [soft\|mixed\|hard]`, `merge <rev>`, `rebase <rev>`, `continue-op`, `skip-op`, `abort-op` (`reset`/`rebase`/`abort-op` open a confirm dialog — follow with `dialog-confirm`) |
 | Stashes | `stash-push [msg]`, `stash-apply [i]`, `stash-pop <i>`, `stash-drop <i>`, `stash-clear` |
 | Inspection | `blame [path]`, `file-history [path]` (async — follow with `wait`), `command-log` |
@@ -564,7 +575,7 @@ below tracks the remaining gaps honestly.
 | File history | Done overlay (`git log --follow`, jj `files()`); jumps to commit on click |
 | Revision compare / branch diff | Yes: two revisions (`a..b`) or since the branch point (`a...b`), commits and combined diff |
 | Git command logs | Done overlay (in-memory last 500 commands with output) |
-| Interactive rebase | Not yet (single-commit reset/revert/cherry-pick/rebase only) |
+| Interactive rebase | Yes: reword, squash, fixup, reorder and drop (linear history) |
 | Reword / squash other commits | Partial: amend HEAD (Git), jj squash working copy (`jj squash`) |
 | Submodules | Not yet |
 | Worktrees | Not yet |
@@ -667,8 +678,7 @@ cargo test
   URL userinfo is redacted in the command log, remotes panel/copy, script state
   and error messages. Only local mutations and `git status` take the per-repo
   command lock; read-only diffs/logs and fetch/push do not block the tab.
-- Advanced Git features not yet implemented (interactive rebase, built-in
-  conflict editor, submodules, worktrees, LFS, bisect, GitFlow, archives,
+- Advanced Git features not yet implemented (built-in conflict editor, submodules, worktrees, LFS, bisect, GitFlow, archives,
   image diff, revision compare, preferences/themes) are
   tracked in the parity table above.
 - Jujutsu has no staging area; Katana presents jj's working-copy diff and
